@@ -25,3 +25,14 @@ body.paper-reading-mode .workspace .cardpane{min-height:calc(100vh - 70px)}
 body.paper-reading-mode .paperCardArea{max-height:none}
 body.paper-reading-mode .researchScroll{height:calc(100vh - 360px);min-height:520px}
 body.paper-reading-mode .wrap{max-width:1500px}
+
+/* v2.0.0 Local-First Library UI additions */
+.tabRow{display:flex;gap:8px;margin-bottom:12px;border-bottom:1px solid #eceff2;padding-bottom:8px}
+.uploadDrop{border:1px dashed #b9c5d3;border-radius:10px;padding:16px;background:#f8fafc}
+.formGrid{display:grid;grid-template-columns:120px 1fr;gap:8px 12px;align-items:center}
+.formGrid label{font-size:13px;font-weight:600;color:#4d5963}
+.formGrid input,.formGrid select,.formGrid textarea{width:100%;padding:7px 9px;border:1px solid #cfd6dd;border-radius:7px;font:inherit}
+.formRow{margin-top:10px;font-size:13px;color:#3d4852}
+.dangerbtn{background:#b3261e;color:#fff}
+.dangerbtn:hover{background:#931f18}
+.folderActions{display:flex;gap:6px;flex:0 0 auto}

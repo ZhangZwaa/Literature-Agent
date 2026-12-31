@@ -5,8 +5,8 @@ function paperReadingEsc(e){if(e.key==='Escape'&&document.body.classList.contain
 /* Library tree, Paper View, filing, PDF recovery, Related and Needs Attention. */
 function libraryFolder(n,depth=0){let open=libOpen.has(n.key);let has=(n.children||[]).length||(n.items||[]).length;let kids='';if(open){kids+=(n.items||[]).map(p=>`<div class="paperline ${selectedKey===p.key?'selected':''}"><input class="librarySelect" type="checkbox" ${librarySelected.has(p.key)?'checked':''} onclick="event.stopPropagation()" onchange="toggleLibrarySelected('${p.key}',this.checked)"><span class="paperTitle" onclick="selectItem('${p.key}',this)">📄 ${esc(p.title)}</span><span class="${p.summarized?'ok':(p.has_pdf?'warn':'err')}">●</span></div>`).join('');kids+=(n.children||[]).map(c=>libraryFolder(c,depth+1)).join('')}return `<div><div class="folderline"><span class="twisty" onclick="toggleLib('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="folder" onclick="toggleLib('${n.key}')">📁 ${esc(n.name)}</span></div>${open?`<div class="children">${kids}</div>`:''}</div>`}
 function toggleLib(k){libOpen.has(k)?libOpen.delete(k):libOpen.add(k);renderLibrary()}
-function renderLibrary(){libraryTree.innerHTML=treeData.map(n=>libraryFolder(n)).join('')||'No numeric collections.'}
-function renameFolderTree(nodes,parts=[]){return nodes.map(n=>{let p=[...parts,n.name];return `<div><div class="locrow"><span class="twisty">${(n.children||[]).length?'⌄':''}</span><span class="locname">📁 ${esc(n.name)} <span class="muted">${esc(p.join(' -> '))}</span></span><button class="secondary smallbtn" onclick="renameFolder('${n.key}','${esc(n.name).replaceAll("'","&#39;")}')">Rename</button></div><div class="locchildren">${renameFolderTree(n.children||[],p)}</div></div>`}).join('')}
+function renderLibrary(){libraryTree.innerHTML=treeData.map(n=>libraryFolder(n)).join('')||'No folders yet. Click + New Folder to create one.'}
+function renameFolderTree(nodes,parts=[]){return nodes.filter(n=>n.key!=='__unfiled__').map(n=>{let p=[...parts,n.name];let safeName=esc(n.name).replaceAll("'","&#39;");let delBtn=n.role==='inbox'?'':`<button class="dangerbtn smallbtn" onclick="deleteFolder('${n.key}','${safeName}')">Delete</button>`;return `<div><div class="locrow"><span class="twisty">${(n.children||[]).length?'⌄':''}</span><span class="locname">📁 ${esc(n.name)} <span class="muted">${esc(p.join(' -> '))}</span></span><span class="folderActions"><button class="secondary smallbtn" onclick="renameFolder('${n.key}','${safeName}')">Rename</button>${delBtn}</span></div><div class="locchildren">${renameFolderTree(n.children||[],p)}</div></div>`}).join('')}
 function openRenameManager(){renameTree.innerHTML=renameFolderTree(treeData);renameMsg.textContent='';openModal('renameModal')}
 async function renameFolder(key,oldName){let name=prompt('New folder name:',oldName);if(name===null)return;name=name.trim();if(!name||name===oldName)return;try{renameMsg.textContent='Renaming…';let x=await api('/collections/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,name})});renameMsg.textContent=x.message+' ✓';await waitForCache();await refreshTrees();renameTree.innerHTML=renameFolderTree(treeData)}catch(e){renameMsg.textContent='Error: '+e.message}}
 let missingPdfRows=[],missingPdfSelected=new Set();
@@ -36,8 +36,8 @@ function selectAllMissing(on){missingPdfSelected.clear();document.querySelectorA
 function updateMissingCount(){pdfSelectedCount.textContent=missingPdfSelected.size+' selected'}
 async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys=[...missingPdfSelected];pdfRecoveryMsg.textContent='Checking legal open-access sources for '+keys.length+' paper(s)…';try{let x=await api('/pdf-recovery/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_keys:keys})});let resultHtml=x.results.map(r=>`${r.ok?'✓':'○'} ${esc(r.title||r.key)} — ${esc(r.message)}`).join('<br>');await refreshCounts();await refreshTrees();let y=await api('/pdf-recovery/missing');missingPdfRows=y.items||[];missingPdfSelected.clear();renderMissingPdfs();pdfRecoveryMsg.innerHTML=resultHtml}catch(e){pdfRecoveryMsg.textContent='Error: '+e.message}}
 
-async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';msg.textContent=l.syncing?'Library sync is running…':'No local library cache yet. Click Sync Library once.';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){msg.textContent='Local cache error: '+e.message}}
-async function refreshTrees(){let x=await api('/cache');treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}if(!x.ready&&x.syncing){msg.textContent='Syncing Zotero in background…'}}
+async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';msg.textContent='Local library is initializing. Click Refresh Index.';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){msg.textContent='Local cache error: '+e.message}}
+async function refreshTrees(){let x=await api('/cache');treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}if(!x.ready&&x.syncing){msg.textContent='Refreshing local library index…'}}
 async function selectItem(k){
 selectedKey=k;renderLibrary();
 let title='';for(const root of treeData){const q=[root];while(q.length){const n=q.shift(),hit=(n.items||[]).find(p=>p.key===k);if(hit){title=hit.title;break}q.push(...(n.children||[]))}if(title)break}
@@ -51,15 +51,15 @@ function paperAuthorsHtml(authors){
   return shown.map(esc).join(' · ')+more;
 }
 function paperTagsHtml(tags){let a=(tags||[]).map(x=>typeof x==='string'?x:(x.tag||'')).filter(Boolean);return `<div class="paperTags">${a.map(t=>`<span class="paperTag">${esc(t)} <button title="Remove tag" onclick='removePaperTag(${JSON.stringify(t)})'>×</button></span>`).join('')}<button class="secondary smallbtn" onclick="addPaperTag()">+ Tag</button></div>`}
-async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add Zotero tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});await selectItem(selectedKey)}catch(e){alert('Could not add tag: '+e.message)}}
+async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});await selectItem(selectedKey)}catch(e){alert('Could not add tag: '+e.message)}}
 async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});await selectItem(selectedKey)}catch(e){alert('Could not remove tag: '+e.message)}}
 
 function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._paperNextAction=na;
-let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':'Research Card'):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' Zotero records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
+let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':'Research Card'):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
 let cls=[cl.paper_type,cl.research_area].filter(Boolean).map(v=>`<span class="paperBadge subtle">${esc(v)}</span>`).join('');
 paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div class="paperFacts"><div><b>Authors</b> ${paperAuthorsHtml(r.authors||[])}</div><div><b>DOI</b> ${esc(r.doi||'Unavailable')}</div><div><b>Location</b> ${esc((r.locations||[]).join(' · ')||'Unfiled')}</div><div><b>Tags</b> ${paperTagsHtml(r.tags||[])}</div></div><details class="paperAbstract"><summary><b>Abstract</b></summary><div>${mathEsc(r.abstract||'No abstract available.')}</div></details>`;
 let acts=x.activity||[], comps=x.comparisons||[];paperActivity.style.display='block';paperActivity.innerHTML=`<div class="paperSectionTitle">Activity</div>${acts.length?acts.map(a=>`<div class="paperActivityRow">✓ ${esc(a.label)}</div>`).join(''):'<div class="muted">No saved analyses yet.</div>'}${comps.length?`<div class="paperComparisonLinks">${comps.map(q=>`<a onclick="openSavedComparison('${q.id}')">${esc(q.label)}</a>`).join('')}</div>`:''}<div class="paperNext"><b>Next</b> ${esc(na.reason||'')}</div>`;
-let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';
+let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
 if(c){renderResearchCard(c);showRecommendation(c.recommended_collection||'')}else{inlineCard.innerHTML='<div class="paperNoCard"><b>Research Card</b><br><span class="muted">No Research Card yet.</span></div>';recommend.classList.add('hidden')}
 }
 async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._paperNextAction||{}).kind;if(a==='find_pdf'){await openPdfRecovery();missingPdfSelected.clear();missingPdfSelected.add(selectedKey);renderMissingPdfs();return}if(a==='file'){openLocation();return}let b=document.getElementById('paperPrimaryBtn'),old=b.textContent,keyAtStart=selectedKey;b.disabled=true;b.textContent='Working…';paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting…</div>';try{let endpoint=a==='analyze_abstract'?'/process/abstract':'/process/manual';let force=(a==='ready'||a==='upgrade');let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Analysis started')+'</div>';await waitForManualJob(r.item_key||keyAtStart);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart)}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Analysis failed: '+esc(e.message)+'</div>'}finally{b.disabled=false;if(b.textContent==='Working…')b.textContent=old}}
@@ -135,7 +135,7 @@ let relatedRequestId=0;
 async function findRelated(force=false){
   if(!selectedKey)return;
   const rid=++relatedRequestId, key=selectedKey;
-  let b=document.getElementById('relatedBtn'),old=b.textContent;b.disabled=true;b.textContent=force?'Refreshing…':'Finding Related…';
+  let b=document.getElementById('relatedBtn'),old=b?b.textContent:'Related';if(b){b.disabled=true;b.textContent=force?'Refreshing…':'Finding Related…';}
   relatedPanel.style.display='block';related.innerHTML='<div class="muted">Screening the local Library…</div>';
   const controller=new AbortController(); const timer=setTimeout(()=>controller.abort(),35000);
   // Show useful phase feedback even though the endpoint remains a single request.
@@ -151,8 +151,210 @@ async function findRelated(force=false){
     related.innerHTML=`<div class="relatedMeta">${meta}</div>${notice}${rows||'<div class="muted">No sufficiently related papers found.</div>'}`;
     let rb=document.getElementById('refreshRelatedBtn');if(rb)rb.style.display='inline-block';relatedPanel.scrollIntoView({behavior:'smooth',block:'start'});
   }catch(e){if(rid!==relatedRequestId)return;related.innerHTML=e.name==='AbortError'?'<div class="warn">Related Papers timed out. The server will no longer wait indefinitely; try Refresh related once.</div>':'<div class="err">Error: '+esc(e.message)+'</div>'}
-  finally{clearTimeout(timer);clearTimeout(phaseTimer);if(rid===relatedRequestId){b.disabled=false;b.textContent=old}}
+  finally{clearTimeout(timer);clearTimeout(phaseTimer);if(rid===relatedRequestId&&b){b.disabled=false;b.textContent=old}}
 }
 function closeRelated(){relatedRequestId++;relatedPanel.style.display='none';related.innerHTML=''}
 async function openNeedsAttention(){let x=await api('/library/needs-attention');let g=x.groups||{},labels={pdf:'Missing PDF',analysis:'Needs Analysis',filing:'Needs Filing',upgrade:'Upgrade Available'};let html='';for(const k of ['pdf','analysis','filing','upgrade']){let rows=g[k]||[];if(!rows.length)continue;html+=`<div class="attentionGroup"><b>${labels[k]} · ${rows.length}</b>`+rows.map(r=>`<div class="attentionRow" onclick="closeModal('attentionModal');selectItem('${r.key}');document.getElementById('workspace').scrollIntoView({behavior:'smooth'})">${esc(r.title)} <span class="muted">${esc(r.year||'')}</span></div>`).join('')+'</div>'}attentionList.innerHTML=html||'<span class="ok">Everything is ready.</span>';openModal('attentionModal')}
 async function refreshNeedsAttention(){try{let x=await api('/library/needs-attention'),e=document.getElementById('needsAttentionCount');if(e)e.textContent='('+x.count+')'}catch(e){}}
+
+
+/* Local-first library CRUD, PDF upload/preview, and folder management. */
+function _populateAddFolderSelect(){
+  let sel=document.getElementById('addPaperFolder');
+  if(!sel)return;
+  let prev=sel.value;
+  sel.innerHTML='<option value="">Default Inbox</option>'+collectionRows.filter(r=>r.key!=='__unfiled__').map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');
+  if([...sel.options].some(o=>o.value===prev))sel.value=prev;
+}
+function openAddPaperModal(){
+  _populateAddFolderSelect();
+  let m=document.getElementById('addPaperMsg');if(m)m.textContent='';
+  setAddPaperTab('pdf');
+  openModal('addPaperModal');
+}
+function setAddPaperTab(tab){
+  const map={pdf:['addTabPdf','addPanePdf'],id:['addTabId','addPaneId'],manual:['addTabManual','addPaneManual']};
+  for(const [k,[bid,pid]] of Object.entries(map)){
+    let b=document.getElementById(bid),p=document.getElementById(pid);
+    if(b)b.className=(k===tab?'smallbtn':'secondary smallbtn');
+    if(p)p.style.display=(k===tab?'block':'none');
+  }
+}
+async function submitUploadPdfs(){
+  let inp=document.getElementById('addPdfFiles'),m=document.getElementById('addPaperMsg');
+  if(!inp||!inp.files||!inp.files.length){if(m)m.textContent='Select at least one PDF file.';return}
+  let fd=new FormData();
+  for(const f of inp.files)fd.append('files',f);
+  let onlineEl=document.getElementById('addPdfOnline');
+  fd.append('online_lookup',(onlineEl&&!onlineEl.checked)?'false':'true');
+  let folder=(document.getElementById('addPaperFolder')||{}).value||'';
+  if(folder)fd.append('collection_keys',folder);
+  if(m)m.textContent='Uploading and extracting metadata from PDF(s)...';
+  try{
+    let r=await fetch('/library/upload-pdf',{method:'POST',body:fd});
+    let x=await r.json();
+    if(!r.ok||x.ok===false)throw Error(x.message||x.error||('HTTP '+r.status));
+    if(m)m.textContent=x.message||'Uploaded';
+    inp.value='';
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    if((x.results||[]).length===1&&x.results[0].item_key){closeModal('addPaperModal');await selectItem(x.results[0].item_key)}
+  }catch(e){if(m)m.textContent='Error: '+e.message}
+}
+async function submitAddByIdentifier(){
+  let inp=document.getElementById('addIdInput'),m=document.getElementById('addPaperMsg');
+  let raw=inp?inp.value.trim():'';
+  if(!raw){if(m)m.textContent='Enter a DOI, arXiv ID, or PMID.';return}
+  let folder=(document.getElementById('addPaperFolder')||{}).value||'';
+  let fetchPdf=!!(document.getElementById('addIdFetchPdf')||{}).checked;
+  if(m)m.textContent='Looking up metadata...';
+  try{
+    let x=await api('/library/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifier:raw,fetch_metadata:true,fetch_pdf:fetchPdf,collection_keys:folder?[folder]:[]})});
+    if(m)m.textContent=x.message||'Added';
+    if(inp)inp.value='';
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    if(x.item_key){closeModal('addPaperModal');await selectItem(x.item_key)}
+  }catch(e){if(m)m.textContent='Error: '+e.message}
+}
+async function submitAddManual(){
+  let m=document.getElementById('addPaperMsg');
+  let title=(document.getElementById('addManTitle')||{}).value?.trim()||'';
+  if(!title){if(m)m.textContent='Title is required.';return}
+  let folder=(document.getElementById('addPaperFolder')||{}).value||'';
+  let authorsRaw=(document.getElementById('addManAuthors')||{}).value?.trim()||'';
+  let tagsRaw=(document.getElementById('addManTags')||{}).value?.trim()||'';
+  let payload={
+    title,
+    authors:authorsRaw?authorsRaw.split(/[;\n]+/).map(s=>s.trim()).filter(Boolean):[],
+    year:(document.getElementById('addManYear')||{}).value?.trim()||'',
+    journal:(document.getElementById('addManJournal')||{}).value?.trim()||'',
+    doi:(document.getElementById('addManDoi')||{}).value?.trim()||'',
+    arxiv_id:(document.getElementById('addManArxiv')||{}).value?.trim()||'',
+    pmid:(document.getElementById('addManPmid')||{}).value?.trim()||'',
+    url:(document.getElementById('addManUrl')||{}).value?.trim()||'',
+    abstract:(document.getElementById('addManAbstract')||{}).value?.trim()||'',
+    tags:tagsRaw?tagsRaw.split(',').map(s=>s.trim()).filter(Boolean):[],
+    collection_keys:folder?[folder]:[],
+    fetch_metadata:false
+  };
+  if(m)m.textContent='Creating paper...';
+  try{
+    let x=await api('/library/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if(m)m.textContent=x.message||'Added';
+    ['addManTitle','addManAuthors','addManYear','addManJournal','addManDoi','addManArxiv','addManPmid','addManUrl','addManAbstract','addManTags'].forEach(id=>{let el=document.getElementById(id);if(el)el.value=''});
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    if(x.item_key){closeModal('addPaperModal');await selectItem(x.item_key)}
+  }catch(e){if(m)m.textContent='Error: '+e.message}
+}
+async function createTopLevelFolder(){
+  let name=prompt('New top-level folder name:');
+  if(name===null)return;
+  name=name.trim();
+  if(!name)return;
+  try{
+    let x=await api('/collections/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parent_key:null})});
+    msg.textContent=x.message||'Folder created';
+    await refreshTrees();
+    let rt=document.getElementById('renameTree');
+    if(rt&&document.getElementById('renameModal').style.display==='flex'){rt.innerHTML=renameFolderTree(treeData);let rm=document.getElementById('renameMsg');if(rm)rm.textContent=x.message||''}
+  }catch(e){alert('Could not create folder: '+e.message)}
+}
+async function deleteFolder(key,name){
+  if(!confirm(`Delete folder "${name}" and any subfolders?\n\nPapers will NOT be deleted. Any paper left without a folder will be moved to Inbox.`))return;
+  let rm=document.getElementById('renameMsg');
+  try{
+    if(rm)rm.textContent='Deleting...';
+    let x=await api('/collections/'+encodeURIComponent(key),{method:'DELETE'});
+    if(rm)rm.textContent=x.message||'Deleted';
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    let rt=document.getElementById('renameTree');if(rt)rt.innerHTML=renameFolderTree(treeData);
+  }catch(e){if(rm)rm.textContent='Error: '+e.message;else alert(e.message)}
+}
+function openCurrentPaperPdf(){
+  if(!selectedKey)return;
+  window.open('/item/'+encodeURIComponent(selectedKey)+'/pdf','_blank');
+}
+function triggerUploadPaperPdf(){
+  if(!selectedKey)return;
+  let inp=document.getElementById('paperPdfFileInput');
+  if(inp){inp.value='';inp.click()}
+}
+async function uploadPaperPdfFile(inp){
+  if(!selectedKey||!inp||!inp.files||!inp.files.length)return;
+  let key=selectedKey,fd=new FormData();
+  fd.append('file',inp.files[0]);
+  paperActivity.style.display='block';
+  paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">Uploading PDF...</div>';
+  try{
+    let r=await fetch('/item/'+encodeURIComponent(key)+'/pdf',{method:'POST',body:fd});
+    let x=await r.json();
+    if(!r.ok||x.ok===false)throw Error(x.message||x.error||('HTTP '+r.status));
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    if(selectedKey===key)await selectItem(key);
+  }catch(e){
+    paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">PDF upload failed: '+esc(e.message)+'</div>';
+  }finally{inp.value=''}
+}
+async function openEditPaperModal(){
+  if(!selectedKey)return;
+  let m=document.getElementById('editPaperMsg');if(m)m.textContent='';
+  try{
+    let x=await api('/item/'+encodeURIComponent(selectedKey)+'/details');
+    let r=x.item||{};
+    document.getElementById('editTitle').value=r.title||'';
+    document.getElementById('editAuthors').value=(r.authors||[]).map(a=>typeof a==='string'?a:(a.name||'')).filter(Boolean).join('; ');
+    document.getElementById('editYear').value=r.year||'';
+    document.getElementById('editPublished').value=r.published||'';
+    document.getElementById('editJournal').value=r.journal||'';
+    document.getElementById('editDoi').value=r.doi||'';
+    document.getElementById('editArxiv').value=r.arxiv_id||'';
+    document.getElementById('editPmid').value=r.pmid||'';
+    document.getElementById('editUrl').value=r.url||'';
+    document.getElementById('editAbstract').value=r.abstract||'';
+    document.getElementById('editNotes').value=r.user_notes||'';
+    openModal('editPaperModal');
+  }catch(e){alert('Could not load paper details: '+e.message)}
+}
+async function submitEditPaper(){
+  if(!selectedKey)return;
+  let key=selectedKey,m=document.getElementById('editPaperMsg');
+  let title=document.getElementById('editTitle').value.trim();
+  if(!title){if(m)m.textContent='Title is required.';return}
+  let authorsRaw=document.getElementById('editAuthors').value.trim();
+  let payload={
+    title,
+    authors:authorsRaw?authorsRaw.split(/[;\n]+/).map(s=>s.trim()).filter(Boolean):[],
+    year:document.getElementById('editYear').value.trim(),
+    published:document.getElementById('editPublished').value.trim(),
+    journal:document.getElementById('editJournal').value.trim(),
+    doi:document.getElementById('editDoi').value.trim(),
+    arxiv_id:document.getElementById('editArxiv').value.trim(),
+    pmid:document.getElementById('editPmid').value.trim(),
+    url:document.getElementById('editUrl').value.trim(),
+    abstract:document.getElementById('editAbstract').value.trim(),
+    user_notes:document.getElementById('editNotes').value.trim()
+  };
+  if(m)m.textContent='Saving...';
+  try{
+    await api('/item/'+encodeURIComponent(key),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    closeModal('editPaperModal');
+    await refreshCounts();await refreshTrees();
+    if(selectedKey===key)await selectItem(key);
+  }catch(e){if(m)m.textContent='Error: '+e.message}
+}
+async function deleteCurrentPaper(){
+  if(!selectedKey)return;
+  let label=selectedTitleText||selectedKey;
+  if(!confirm(`Delete "${label}" from the local library?\n\nIts metadata, tags, folder links, and Research Card will be removed.`))return;
+  let key=selectedKey;
+  try{
+    await api('/item/'+encodeURIComponent(key),{method:'DELETE'});
+    selectedKey=null;selectedTitleText='';
+    librarySelected.delete(key);
+    paperActions.style.display='none';
+    inlineCardTitle.textContent='';
+    paperOverview.innerHTML='<span class="muted">Select a paper.</span>';
+    paperActivity.style.display='none';
+    inlineCard.innerHTML='';
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+  }catch(e){alert('Could not delete paper: '+e.message)}
+}

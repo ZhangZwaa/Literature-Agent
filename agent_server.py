@@ -13,15 +13,15 @@ import xml.etree.ElementTree as ET
 import hashlib
 from datetime import datetime, timedelta
 from pathlib import Path
-from flask import Flask, jsonify, request, Response, send_from_directory
+from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "1.12.2"
+SERVER_VERSION = "2.0.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "1.12.2"
+SERVICE_VERSION = "2.0.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -45,10 +45,17 @@ LOCAL_LLM_FILE = BASE_DIR / "user" / "local_llm.json"
 PRIMARY_LLM_FILE = BASE_DIR / "user" / "llm.json"
 _cache_lock = threading.Lock()
 _cache_syncing = False
-_reconcile_lock = threading.Lock()
-_reconcile_timer = None
-RECONCILE_IDLE_SECONDS = 12
 from core.local_store import usage_summary, usage_history, clear_usage_history, upsert_paper
+from core.local_library import (
+    LocalLibrary,
+    fetch_metadata_by_identifier,
+    extract_pdf_metadata,
+    parse_identifier,
+    normalize_doi,
+    normalize_arxiv,
+    normalize_pmid,
+    safe_pdf_filename,
+)
 from core.embeddings import index_paper, related_local, sync_cache_index
 from core.knowledge_service import retrieve as knowledge_retrieve, build_prompt as knowledge_build_prompt
 from core.metadata_enrichment import enrich_metadata
@@ -69,13 +76,23 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "1.12.2"
+APP_VERSION = "2.0.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
 STATIC_DIR = WEB_DIR / 'static'
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path='/static')
 configure_settings(BASE_DIR, SETTINGS_FILE, DEFAULT_CONFIG_FILE, USER_PROFILE_FILE, PROMPTS_FILE)
+_local_library = None
+_local_library_lock = threading.Lock()
+
+
+def _lib():
+    global _local_library
+    with _local_library_lock:
+        if _local_library is None:
+            _local_library = LocalLibrary(BASE_DIR, settings_reader=read_settings)
+    return _local_library
 _lock = threading.Lock()
 _state = {
     "running": False, "mode": None, "item_key": None,
@@ -97,111 +114,90 @@ def set_state(**kwargs):
     with _lock:
         _state.update(kwargs)
 
-def _is_zotero_version_conflict(exc):
-    text=(type(exc).__name__+" "+str(exc)).lower()
-    return ("preconditionfailed" in text or "precondition failed" in text or
-            "code: 412" in text or "status 412" in text or "http 412" in text)
+def _item_to_agent_envelope(item):
+    if not item:
+        return None
+    return {
+        "key": item["key"],
+        "data": {
+            "key": item["key"],
+            "title": item.get("title", "Untitled"),
+            "DOI": item.get("doi", ""),
+            "date": item.get("published") or item.get("year") or "",
+            "dateAdded": item.get("date_added", ""),
+            "url": item.get("url", ""),
+            "abstractNote": item.get("abstract", ""),
+            "itemType": item.get("item_type", "journalArticle"),
+            "collections": list(item.get("collection_keys") or []),
+            "tags": list(item.get("tags") or []),
+            "creators": list(item.get("creators") or []),
+        },
+    }
 
-def _update_zotero_item_fresh(agent, item_key, mutate, retries=1):
-    """Fresh GET -> minimal mutation -> PATCH, with one retry on Zotero HTTP 412."""
-    last=None
-    for attempt in range(retries+1):
-        fresh=agent.zot.item(item_key)
-        if not fresh or not fresh.get("data"):
-            raise RuntimeError(f"Zotero item not found: {item_key}")
-        changed=bool(mutate(fresh["data"]))
-        if not changed:
-            return fresh
-        try:
-            agent.zot.update_item(fresh)
-            return agent.zot.item(item_key) or fresh
-        except Exception as exc:
-            last=exc
-            if not _is_zotero_version_conflict(exc) or attempt>=retries:
-                raise
-    raise last
 
 def run_job(mode, item_key=None, force=False):
     set_state(running=True, mode=mode, item_key=item_key,
               started_at=datetime.now().isoformat(timespec="seconds"),
               finished_at=None, last_error=None, last_result=None,
-              stage="starting", stage_message="Starting analysis…")
+              stage="starting", stage_message="Starting analysis...")
     try:
         agent = load_agent()
+        lib = _lib()
         if mode == "scan":
             agent.main()
+            _refresh_dashboard_snapshot()
             result = "Scan complete"
         else:
-            item = agent.zot.item(item_key)
-            if not item or not item.get("data"):
-                raise RuntimeError(f"Zotero item not found: {item_key}")
-            def is_agent_analysis_note(child):
-                d = child.get("data", {})
-                if d.get("itemType") != "note":
-                    return False
-                note = str(d.get("note", "") or "")
-                upper = note.upper()
-                return agent.AI_NOTE_MARKER.lower() in note.lower() or "RESEARCH CARD" in upper
-
+            local_item = lib.get_item(item_key)
+            if not local_item:
+                raise RuntimeError(f"Paper not found in local library: {item_key}")
+            item = _item_to_agent_envelope(local_item)
             if force:
-                # Re-analyze deliberately replaces every agent-owned analysis note, including
-                # newer Research Cards that do not contain the legacy AI_NOTE_MARKER string.
-                for child in agent.get_children(item_key):
-                    if is_agent_analysis_note(child):
-                        agent.zot.delete_item(child)
-                def remove_agent_tag(data):
-                    tags=data.get("tags", [])
-                    cleaned=[t for t in tags if t.get("tag", "").lower() != agent.AI_TAG.lower()]
-                    if len(cleaned)==len(tags): return False
-                    data["tags"]=cleaned; return True
-                # Deleting a child note can advance the parent's Zotero version, so never PATCH
-                # the parent object fetched before those deletes. Fresh-read it first.
-                item=_update_zotero_item_fresh(agent,item_key,remove_agent_tag)
+                lib.delete_research_card(item_key)
+                try:
+                    lib.remove_tag(item_key, agent.AI_TAG)
+                except Exception:
+                    pass
                 clear_card_cache(item_key)
+                local_item = lib.get_item(item_key)
+                item = _item_to_agent_envelope(local_item)
             elif mode == "manual_process":
-                # The Paper View says Analyze only when no parseable Research Card exists.
-                # Older agent summary notes can still make is_already_summarized() return True,
-                # producing the observed instant no-op. Explicit Analyze upgrades that legacy
-                # state: remove only agent-owned legacy/unparseable notes + processing tag,
-                # then build a fresh Research Card from the attached PDF.
                 clear_card_cache(item_key)
                 existing_card = research_card_for_item(agent, item_key)
                 if not existing_card:
-                    for child in agent.get_children(item_key):
-                        if is_agent_analysis_note(child):
-                            agent.zot.delete_item(child)
-                    def remove_agent_tag(data):
-                        tags=data.get("tags", [])
-                        cleaned=[t for t in tags if t.get("tag", "").lower() != agent.AI_TAG.lower()]
-                        if len(cleaned)==len(tags): return False
-                        data["tags"]=cleaned; return True
-                    item=_update_zotero_item_fresh(agent,item_key,remove_agent_tag)
-            elif mode == "process":
-                # Routine processing keeps the cheap tag/note short-circuit.
-                pass
+                    lib.delete_research_card(item_key)
+                    try:
+                        lib.remove_tag(item_key, agent.AI_TAG)
+                    except Exception:
+                        pass
+                    local_item = lib.get_item(item_key)
+                    item = _item_to_agent_envelope(local_item)
+
             def progress(stage, message):
                 set_state(stage=stage, stage_message=message)
+
             if mode == "abstract_process":
-                data=item.get("data", {})
-                abstract=str(data.get("abstractNote") or "").strip()
+                data = item.get("data", {})
+                abstract = str(data.get("abstractNote") or "").strip()
                 if len(abstract) < 80:
                     raise RuntimeError("No usable abstract is available for this paper.")
-                progress("abstract", "Analyzing title + abstract…")
-                summary=agent.summarize_abstract(data.get("title","Untitled"), data.get("DOI",""), abstract, progress=progress)
-                progress("zotero_write", "Saving Abstract Card to Zotero…")
-                agent.write_summary_to_zotero(item_key, summary)
-                try: agent.add_ai_tag(item_key)
-                except Exception: pass
-                status="abstract_generated"
+                progress("abstract", "Analyzing title + abstract...")
+                summary = agent.summarize_abstract(data.get("title", "Untitled"), data.get("DOI", ""), abstract, progress=progress)
+                progress("writing_card", "Saving Abstract Card locally...")
+                agent.write_summary(item_key, summary, model=getattr(agent, "MODEL", ""), evidence_level="abstract")
+                try:
+                    agent.add_ai_tag(item_key)
+                except Exception:
+                    pass
+                status = "abstract_generated"
             else:
                 status = agent.process_paper(item, progress=progress)
             if mode == "manual_process" and status == "already_done":
                 clear_card_cache(item_key)
                 if not research_card_for_item(agent, item_key):
-                    raise RuntimeError("Manual analysis was skipped by legacy summary state; the item still has no parseable Research Card")
+                    raise RuntimeError("Manual analysis was skipped by legacy summary state; no parseable Research Card exists")
             clear_card_cache(item_key)
-            _patch_cached_paper_state(item_key,has_pdf=True,agent=agent)
-            _schedule_cache_reconcile()
+            _refresh_dashboard_snapshot()
             result = f"{mode}: {status}"
         set_state(last_result=result, stage="done", stage_message=result)
     except Exception as exc:
@@ -214,6 +210,7 @@ def run_job(mode, item_key=None, force=False):
     finally:
         set_state(running=False, finished_at=datetime.now().isoformat(timespec="seconds"))
 
+
 def start_job(mode, item_key=None, force=False):
     with _lock:
         if _state["running"]:
@@ -221,138 +218,77 @@ def start_job(mode, item_key=None, force=False):
     threading.Thread(target=run_job, args=(mode, item_key, force), daemon=True).start()
     return True
 
+
 def library_snapshot():
-    agent = load_agent()
-    keys = agent.get_target_collection_keys()
-    items = agent.collect_unique_items(keys)
-    summarized = pending = no_pdf = 0
-    recent = []
-    for item in items:
-        d = item.get("data", {})
-        key = d.get("key")
-        done = agent.has_ai_summary_note(key)
-        pdf = agent.find_pdf_attachment(key)
-        if done:
-            summarized += 1
-        elif pdf:
-            pending += 1
-        else:
-            no_pdf += 1
-        card = research_card_for_item(agent, key)
-        recent.append({
-            "key": key,
-            "title": d.get("title", "Untitled"),
-            "year": d.get("date", "")[:4],
-            "summarized": done,
-            "has_pdf": bool(pdf),
-            "card": card,
-        })
+    snap = _lib().build_cache_payload(read_settings())
+    items = list((snap.get("items") or {}).values())
+    recent = [
+        {
+            "key": r["key"],
+            "title": r.get("title", "Untitled"),
+            "year": r.get("year", ""),
+            "summarized": bool(r.get("summarized")),
+            "has_pdf": bool(r.get("has_pdf")),
+            "card": r.get("card"),
+        }
+        for r in items
+    ]
     return {
-        "total": len(items), "summarized": summarized,
-        "pending": pending, "no_pdf": no_pdf,
+        "total": snap["total"],
+        "summarized": snap["summarized"],
+        "pending": snap["pending"],
+        "no_pdf": snap["no_pdf"],
         "items": recent[-30:][::-1],
     }
 
 
-
 ZOTERO_ROLE_ORDER = ("inbox", "research", "methods", "review", "projects")
-ZOTERO_ROLE_PREFIX = {"inbox":"00", "research":"01", "methods":"02", "review":"03", "projects":"04"}
-
-def _zotero_role_sets(agent, collections=None):
-    """Resolve semantic role scopes. Inbox is one key; other roles may contain many top-level keys."""
-    collections=collections if collections is not None else agent.get_all_collections()
-    tops=[c for c in collections if not c.get('data',{}).get('parentCollection')]; by={c['data']['key']:c for c in tops}
-    cfg=read_settings().get('zotero_integration') or {}; saved_sets=cfg.get('role_sets') or {}; legacy=cfg.get('roles') or {}
-    out={}
-    for role in ZOTERO_ROLE_ORDER:
-        vals=saved_sets.get(role)
-        if role=='inbox': vals=[str(cfg.get('inbox_key') or legacy.get('inbox') or '').strip()]
-        elif not isinstance(vals,list): vals=[str(legacy.get(role) or '').strip()]
-        vals=[str(x).strip() for x in (vals or []) if str(x).strip() in by]
-        if not vals:
-            matches=[c['data']['key'] for c in tops if str(c['data'].get('name') or '').startswith(ZOTERO_ROLE_PREFIX[role])]
-            if len(matches)==1: vals=matches
-        out[role]=list(dict.fromkeys(vals))
-    return out
-
-def _zotero_role_map(agent, collections=None):
-    """Default destination per role; backward-compatible callers still receive one key."""
-    collections=collections if collections is not None else agent.get_all_collections(); sets=_zotero_role_sets(agent,collections)
-    cfg=read_settings().get('zotero_integration') or {}; defaults=cfg.get('role_defaults') or {}; legacy=cfg.get('roles') or {}; out={}
-    for role in ZOTERO_ROLE_ORDER:
-        if role=='inbox':
-            if sets[role]: out[role]=sets[role][0]
-        else:
-            k=str(defaults.get(role) or legacy.get(role) or '').strip(); out[role]=k if k in sets[role] else (sets[role][0] if sets[role] else '')
-            if not out[role]: out.pop(role,None)
-    return out
-
-def _zotero_integration_snapshot(agent):
-    collections=agent.get_all_collections(); sets=_zotero_role_sets(agent,collections); defaults=_zotero_role_map(agent,collections)
-    tops=[c for c in collections if not c.get('data',{}).get('parentCollection')]
-    rows=sorted([{'key':c['data']['key'],'name':c['data'].get('name','')} for c in tops],key=lambda x:x['name'].lower())
-    names={x['key']:x['name'] for x in rows}; cfg=read_settings().get('zotero_integration') or {}
-    return {'roles':defaults,'role_sets':sets,'role_defaults':defaults,'role_names':{r:names.get(k,'') for r,k in defaults.items()},'collections':rows,'sync_status_tags':bool(cfg.get('sync_status_tags',True))}
-
-def _managed_root_keys(agent, collections=None):
-    sets=_zotero_role_sets(agent,collections); return {k for vals in sets.values() for k in vals}
-
-def collection_catalog(agent):
-    """Collections under the Zotero roots assigned semantic Literature Agent roles."""
-    collections = agent.get_all_collections()
-    by_key = {c["data"]["key"]: c for c in collections}
-    managed_roots=_managed_root_keys(agent,collections)
-    # Backward-compatible fallback for a brand-new install before role discovery succeeds.
-    if not managed_roots:
-        managed_roots={c['data']['key'] for c in collections if not c['data'].get('parentCollection') and str(c['data'].get('name') or '')[:1].isdigit()}
-    rows = []
-    for c in collections:
-        d = c["data"]
-        parts = [d.get("name", "")]
-        parent = d.get("parentCollection", False)
-        seen = set(); root_key=d.get('key')
-        while parent and parent not in seen and parent in by_key:
-            seen.add(parent); root_key=parent; pd = by_key[parent]["data"]
-            parts.insert(0, pd.get("name", "")); parent = pd.get("parentCollection", False)
-        if root_key in managed_roots:
-            rows.append({"key":d["key"],"name":d.get("name", ""),"path":" -> ".join(parts),"parts":parts,"root":parts[0] if parts else '',"root_key":root_key,"parent":d.get("parentCollection",False) or None})
-    rows.sort(key=lambda x: x["parts"])
-    return rows
+ZOTERO_ROLE_PREFIX = {"inbox": "00", "research": "01", "methods": "02", "review": "03", "projects": "04"}
 
 
-def collection_tree_snapshot(agent):
-    catalog = collection_catalog(agent); allowed = {r["key"]:r for r in catalog}
-    children = {k:[] for k in allowed}; roots=[]
-    for key,row in allowed.items():
-        parent=row.get("parent")
-        (children[parent] if parent in allowed else roots).append(key)
-    for ks in children.values(): ks.sort(key=lambda k:allowed[k]["name"].lower())
-    roots.sort(key=lambda k:allowed[k]["name"].lower())
-    direct={}
-    for key in allowed:
-        rows=[]
-        try:
-            for item in agent.zot.collection_items_top(key):
-                d=item.get("data",{})
-                if d.get("itemType") in ("attachment","note"): continue
-                ik=d.get("key")
-                if not ik: continue
-                rows.append({"key":ik,"title":d.get("title","Untitled"),"year":(d.get("date","") or "")[:4],"summarized":bool(agent.has_ai_summary_note(ik)),"has_pdf":bool(agent.find_pdf_attachment(ik))})
-        except Exception: pass
-        direct[key]=rows
-    def build(key):
-        r=allowed[key]
-        return {"key":key,"name":r["name"],"path":r["path"],"items":direct.get(key,[]),"children":[build(k) for k in children.get(key,[])]}
-    return [build(k) for k in roots]
+def _zotero_role_sets(agent=None, collections=None):
+    return _lib().get_role_sets(read_settings())
+
+
+def _zotero_role_map(agent=None, collections=None):
+    return _lib().get_role_map(read_settings())
+
+
+def _zotero_integration_snapshot(agent=None):
+    return _lib().get_integration_snapshot(read_settings())
+
+
+def _managed_root_keys(agent=None, collections=None):
+    sets = _lib().get_role_sets(read_settings())
+    return {k for vals in sets.values() for k in vals}
+
+
+def collection_catalog(agent=None):
+    return _lib().collection_catalog(read_settings())
+
+
+def collection_tree_snapshot(agent=None):
+    return _lib().build_cache_payload(read_settings()).get("tree", [])
+
+
+def _refresh_dashboard_snapshot():
+    """Rebuild and persist dashboard_cache.json snapshot directly from SQLite."""
+    payload = _lib().build_cache_payload(read_settings())
+    _write_dashboard_cache(payload)
+    return payload
 
 
 def _read_dashboard_cache():
     try:
-        if LIBRARY_CACHE_FILE.exists():
-            return json.loads(LIBRARY_CACHE_FILE.read_text(encoding="utf-8"))
+        return _lib().build_cache_payload(read_settings())
     except Exception:
-        pass
-    return {"ready": False, "syncing": _cache_syncing, "tree": [], "items": {}, "total": 0, "summarized": 0, "pending": 0, "no_pdf": 0}
+        try:
+            if LIBRARY_CACHE_FILE.exists():
+                return json.loads(LIBRARY_CACHE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"ready": True, "syncing": False, "tree": [], "items": {}, "aliases": {}, "total": 0, "summarized": 0, "pending": 0, "no_pdf": 0}
+
 
 def _write_dashboard_cache(payload):
     LIBRARY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -360,282 +296,106 @@ def _write_dashboard_cache(payload):
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     tmp.replace(LIBRARY_CACHE_FILE)
 
-def _raw_paper_identity(data):
-    """Identity from raw Zotero item data; used during cache construction before normalized rows exist."""
-    import re
-    doi=_norm_doi(data.get('DOI')) if '_norm_doi' in globals() else str(data.get('DOI') or '').strip().lower()
-    if doi: return 'doi:'+doi
-    blob=' '.join(str(data.get(k) or '') for k in ('url','extra'))
-    m=re.search(r'arxiv(?:\.org/(?:abs|pdf)/|:)\s*([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)',blob,re.I)
-    if m: return 'arxiv:'+re.sub(r'v\d+$','',m.group(1).lower())
-    title=_norm_title(data.get('title')) if '_norm_title' in globals() else re.sub(r'[^a-z0-9]+',' ',str(data.get('title') or '').lower()).strip()
-    year=(str(data.get('date') or '')[:4])
-    return 'fp:'+hashlib.sha256((title+'|'+year).encode('utf-8')).hexdigest()[:24]
 
 def _resolve_cached_key(cache, item_key, prefer_pdf=False):
-    """Resolve any Zotero duplicate key to the logical paper's canonical/action key."""
-    aliases=cache.get('aliases') or {}
-    canonical=aliases.get(item_key,item_key)
-    row=(cache.get('items') or {}).get(canonical)
-    if not row: return item_key
-    if prefer_pdf:
-        for k in row.get('zotero_keys') or [canonical]:
-            rr=(cache.get('record_states') or {}).get(k) or {}
-            if rr.get('has_pdf'): return k
-    return row.get('action_key') or canonical
+    aliases = (cache or {}).get('aliases') or {}
+    return aliases.get(item_key, item_key)
 
-def _authors_from_creators(creators):
-    """Readable Zotero-native author metadata. Zotero remains the source of truth."""
-    out=[]
-    for c in creators or []:
-        if not isinstance(c,dict) or c.get('creatorType') not in ('author','editor','bookAuthor'): continue
-        first=str(c.get('firstName') or '').strip(); last=str(c.get('lastName') or '').strip(); name=str(c.get('name') or '').strip()
-        display=name or ' '.join(x for x in (first,last) if x).strip()
-        if display:
-            out.append({'name':display,'first':first,'last':last,'creator_type':c.get('creatorType','author')})
-    return out
-
-def _build_dashboard_cache():
-    global _cache_syncing
-    with _cache_lock:
-        if _cache_syncing: return
-        _cache_syncing=True
-    try:
-        agent=load_agent(); catalog=collection_catalog(agent); valid={r['key']:r for r in catalog}
-        children={k:[] for k in valid}; roots=[]
-        for key,row in valid.items():
-            parent=row.get('parent'); (children[parent] if parent in valid else roots).append(key)
-        for ks in children.values(): ks.sort(key=lambda k:valid[k]['name'].lower())
-        roots.sort(key=lambda k:valid[k]['name'].lower())
-        raw={}
-        for ck in valid:
-            try:
-                for it in agent.zot.collection_items_top(ck):
-                    d=it.get('data',{})
-                    if d.get('itemType') in ('attachment','note'): continue
-                    if d.get('key'): raw[d['key']]=it
-            except Exception: continue
-        # Inspect every Zotero record, then collapse duplicates by scholarly identity.
-        groups={}; states={}
-        for key,it in raw.items():
-            d=it.get('data',{}); pid=_raw_paper_identity(d)
-            try: done=bool(agent.has_ai_summary_note(key))
-            except Exception: done=False
-            try: pdf=bool(agent.find_pdf_attachment(key))
-            except Exception: pdf=False
-            try: card=research_card_for_item(agent,key)
-            except Exception: card=None
-            states[key]={'has_pdf':pdf,'summarized':done,'has_card':bool(card)}
-            groups.setdefault(pid,[]).append((key,it,card,pdf,done))
-        item_map={}; aliases={}; direct={k:[] for k in valid}; summarized=pending=no_pdf=0
-        for pid,members in groups.items():
-            # Prefer the record with a Card, then PDF, then oldest key deterministically.
-            members.sort(key=lambda z:(bool(z[2]),z[3],z[4],z[0]),reverse=True)
-            canonical=members[0][0]
-            action=next((z[0] for z in members if z[3]),canonical)
-            base=members[0][1].get('data',{}); card=next((z[2] for z in members if z[2]),None)
-            has_pdf=any(z[3] for z in members); done=any(z[4] for z in members)
-            cols=[]
-            for _,it,_,_,_ in members:
-                for ck in it.get('data',{}).get('collections',[]) or []:
-                    if ck in valid and ck not in cols: cols.append(ck)
-            keys=[z[0] for z in members]
-            for k in keys: aliases[k]=canonical
-            if done: summarized+=1
-            elif has_pdf: pending+=1
-            else: no_pdf+=1
-            row={'key':canonical,'action_key':action,'zotero_keys':keys,'duplicate_count':len(keys),'paper_id':pid,
-                 'title':base.get('title','Untitled'),'year':(base.get('date','') or '')[:4],'published':base.get('date','') or '',
-                 'date_added':base.get('dateAdded','') or '','doi':base.get('DOI','') or '','url':base.get('url','') or '',
-                 'abstract':base.get('abstractNote','') or '','extra':base.get('extra','') or '','tags':base.get('tags',[]) or [],
-                 'creators':base.get('creators',[]) or [],'authors':_authors_from_creators(base.get('creators',[]) or []),
-                 'summarized':done,'has_pdf':has_pdf,'card':card,'collection_keys':cols}
-            item_map[canonical]=row
-            mini={k:row[k] for k in ('key','title','year','summarized','has_pdf')}; mini['duplicate_count']=len(keys)
-            for ck in cols: direct[ck].append(dict(mini))
-        for rows in direct.values(): rows.sort(key=lambda r:r['title'].lower())
-        def build(k):
-            r=valid[k]; return {'key':k,'name':r['name'],'path':r['path'],'items':direct[k],'children':[build(c) for c in children[k]]}
-        payload={'ready':True,'syncing':False,'updated_at':datetime.now().isoformat(timespec='seconds'),'tree':[build(k) for k in roots],
-                 'items':item_map,'aliases':aliases,'record_states':states,'total':len(item_map),'summarized':summarized,'pending':pending,'no_pdf':no_pdf}
-        _write_dashboard_cache(payload)
-    except Exception:
-        try:
-            with open(BASE_DIR/'agent.log','a',encoding='utf-8') as f:f.write('\nCACHE SYNC ERROR\n'+traceback.format_exc()+'\n')
-        except Exception: pass
-    finally: _cache_syncing=False
 
 def _start_cache_sync():
-    global _cache_syncing
-    with _cache_lock:
-        if _cache_syncing: return False
-    threading.Thread(target=_build_dashboard_cache, daemon=True).start()
-    return True
+    try:
+        _refresh_dashboard_snapshot()
+        return True
+    except Exception:
+        return False
+
 
 def _cancel_scheduled_reconcile():
-    global _reconcile_timer
-    with _reconcile_lock:
-        if _reconcile_timer is not None:
-            try: _reconcile_timer.cancel()
-            except Exception: pass
-            _reconcile_timer=None
+    return None
 
-def _schedule_cache_reconcile(delay=RECONCILE_IDLE_SECONDS):
-    """Debounced full Zotero reconciliation after a burst of local writes."""
-    global _reconcile_timer
-    def run():
-        global _reconcile_timer
-        with _reconcile_lock: _reconcile_timer=None
-        _start_cache_sync()
-    with _reconcile_lock:
-        if _reconcile_timer is not None:
-            try: _reconcile_timer.cancel()
-            except Exception: pass
-        _reconcile_timer=threading.Timer(float(delay),run)
-        _reconcile_timer.daemon=True
-        _reconcile_timer.start()
 
-def _rebuild_tree_items(cache):
-    """Rebuild only collection membership from cached logical papers; no Zotero reads."""
-    direct={}
-    def collect(nodes):
-        for n in nodes or []:
-            direct[n.get('key')]=[]
-            collect(n.get('children') or [])
-    collect(cache.get('tree') or [])
-    for row in (cache.get('items') or {}).values():
-        mini={k:row.get(k) for k in ('key','title','year','summarized','has_pdf')}
-        mini['duplicate_count']=int(row.get('duplicate_count') or 1)
-        for ck in row.get('collection_keys') or []:
-            if ck in direct: direct[ck].append(dict(mini))
-    for rows in direct.values(): rows.sort(key=lambda r:(r.get('title') or '').lower())
-    def apply(nodes):
-        for n in nodes or []:
-            n['items']=direct.get(n.get('key'),[])
-            apply(n.get('children') or [])
-    apply(cache.get('tree') or [])
+def _schedule_cache_reconcile(delay=0):
+    return None
 
-def _patch_cached_locations(item_key, collection_keys):
-    """Immediately reflect a successful filing operation in dashboard_cache.json."""
-    with _cache_lock:
-        cache=_read_dashboard_cache()
-        canonical=(cache.get('aliases') or {}).get(item_key,item_key)
-        row=(cache.get('items') or {}).get(canonical)
-        if not row: return False
-        row['collection_keys']=list(dict.fromkeys(collection_keys or []))
-        _rebuild_tree_items(cache)
-        cache['updated_at']=datetime.now().isoformat(timespec='seconds')
-        _write_dashboard_cache(cache)
-        return True
-
-def _recount_cache(cache):
-    summarized=pending=no_pdf=0
-    for row in (cache.get('items') or {}).values():
-        if row.get('summarized') or row.get('card'): summarized+=1
-        elif row.get('has_pdf'): pending+=1
-        else: no_pdf+=1
-    cache['total']=len(cache.get('items') or {})
-    cache['summarized']=summarized; cache['pending']=pending; cache['no_pdf']=no_pdf
-
-def _patch_cached_paper_state(item_key, *, has_pdf=None, card_marker=False, agent=None):
-    """Patch PDF/Card state after an operation we just completed, without a full Zotero scan."""
-    with _cache_lock:
-        cache=_read_dashboard_cache(); canonical=(cache.get('aliases') or {}).get(item_key,item_key)
-        row=(cache.get('items') or {}).get(canonical)
-        if not row: return False
-        if has_pdf is not None: row['has_pdf']=bool(has_pdf)
-        if agent is not None:
-            try:
-                card=research_card_for_item(agent,item_key)
-                if card:
-                    row['card']=card; row['summarized']=True
-            except Exception: pass
-        elif card_marker:
-            row['summarized']=True
-        _recount_cache(cache); _rebuild_tree_items(cache)
-        cache['updated_at']=datetime.now().isoformat(timespec='seconds'); _write_dashboard_cache(cache)
-        return True
-
-def _patch_cached_new_watch_item(parent_key, cand, inbox_key, has_pdf=False):
-    if not parent_key: return False
-    with _cache_lock:
-        cache=_read_dashboard_cache()
-        pseudo={'key':parent_key,'title':cand.get('title','Untitled'),'date':cand.get('year',''),'DOI':cand.get('doi',''),'url':cand.get('url',''),'extra':''}
-        pid=_raw_paper_identity(pseudo)
-        canonical=next((k for k,r in (cache.get('items') or {}).items() if r.get('paper_id')==pid),parent_key)
-        if canonical in (cache.get('items') or {}):
-            row=cache['items'][canonical]; keys=row.setdefault('zotero_keys',[canonical])
-            if parent_key not in keys: keys.append(parent_key)
-            row['duplicate_count']=len(keys); row['has_pdf']=bool(row.get('has_pdf') or has_pdf)
-            if inbox_key and inbox_key not in row.setdefault('collection_keys',[]): row['collection_keys'].append(inbox_key)
-        else:
-            row={'key':parent_key,'action_key':parent_key,'zotero_keys':[parent_key],'duplicate_count':1,'paper_id':pid,'title':cand.get('title','Untitled'),
-                 'year':str(cand.get('year') or '')[:4],'published':str(cand.get('year') or ''),'date_added':datetime.now().isoformat(timespec='seconds'),
-                 'doi':cand.get('doi','') or '','url':cand.get('url','') or '','abstract':cand.get('abstract','') or '','extra':'','tags':[],
-                 'summarized':False,'has_pdf':bool(has_pdf),'card':None,'collection_keys':[inbox_key] if inbox_key else []}
-            cache.setdefault('items',{})[parent_key]=row; canonical=parent_key
-        cache.setdefault('aliases',{})[parent_key]=canonical
-        _recount_cache(cache); _rebuild_tree_items(cache); cache['updated_at']=datetime.now().isoformat(timespec='seconds'); _write_dashboard_cache(cache)
-        return True
-
-def _patch_cached_collection_name(collection_key, name):
-    with _cache_lock:
-        cache=_read_dashboard_cache(); changed=False
-        def walk(nodes):
-            nonlocal changed
-            for n in nodes or []:
-                if n.get('key')==collection_key:
-                    n['name']=name; changed=True
-                walk(n.get('children') or [])
-        walk(cache.get('tree') or [])
-        if changed:
-            cache['updated_at']=datetime.now().isoformat(timespec='seconds')
-            _write_dashboard_cache(cache)
-        return changed
 
 @app.get('/cache')
 def cache_api():
-    x=_read_dashboard_cache(); x['syncing']=_cache_syncing
+    x = _read_dashboard_cache()
+    x['syncing'] = False
     return jsonify(ok=True, **x)
+
 
 @app.post('/cache/sync')
 def cache_sync_api():
-    _cancel_scheduled_reconcile()
-    started=_start_cache_sync()
-    return jsonify(ok=True, started=started, message='Background sync started' if started else 'Sync already running')
+    global _cache_syncing
+    with _cache_lock:
+        _cache_syncing = True
+    try:
+        payload = _refresh_dashboard_snapshot()
+        return jsonify(
+            ok=True,
+            started=True,
+            total=payload.get('total', 0),
+            message=f"Local index refreshed ({payload.get('total', 0)} papers)",
+        )
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+    finally:
+        _cache_syncing = False
+
 
 @app.get('/cache/item/<item_key>')
 def cache_item_api(item_key):
-    x=_read_dashboard_cache(); row=(x.get('items') or {}).get(item_key)
-    if not row: return jsonify(ok=False,message='Item not cached yet'),404
+    x = _read_dashboard_cache()
+    row = (x.get('items') or {}).get(item_key)
+    if not row:
+        return jsonify(ok=False, message='Item not found'), 404
     return jsonify(ok=True, **row)
+
 
 @app.get('/zotero/integration')
 def zotero_integration_get():
     try:
-        agent=load_agent(); snap=_zotero_integration_snapshot(agent)
-        return jsonify(ok=True,**snap)
+        return jsonify(ok=True, **_zotero_integration_snapshot())
     except Exception as exc:
-        return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
 
 @app.post('/zotero/integration')
 def zotero_integration_set():
-    data=request.get_json(silent=True) or {}; role_sets=data.get('role_sets') or {}; defaults=data.get('role_defaults') or {}
+    data = request.get_json(silent=True) or {}
+    role_sets = data.get('role_sets') or {}
+    defaults = data.get('role_defaults') or {}
     try:
-        agent=load_agent(); tops={c.get('data',{}).get('key') for c in agent.get_all_collections() if not c.get('data',{}).get('parentCollection')}
-        inbox=str((role_sets.get('inbox') or [data.get('inbox_key') or ''])[0] or '').strip()
-        if inbox and inbox not in tops:return jsonify(ok=False,message='Inbox must reference a top-level Zotero collection'),400
-        cleaned={'inbox':[inbox] if inbox else []}; clean_defaults={}
-        for role in ('research','methods','review','projects'):
-            vals=list(dict.fromkeys(str(x).strip() for x in (role_sets.get(role) or []) if str(x).strip()))
-            if any(k not in tops for k in vals):return jsonify(ok=False,message=f'{role} contains an invalid top-level Zotero collection'),400
-            cleaned[role]=vals; d=str(defaults.get(role) or '').strip()
-            if d and d not in vals:return jsonify(ok=False,message=f'{role} default destination must be selected in that role'),400
-            if vals:clean_defaults[role]=d or vals[0]
-        payload={'role_sets':cleaned,'role_defaults':clean_defaults,'inbox_key':inbox,'sync_status_tags':bool(data.get('sync_status_tags',True))}
-        write_settings({'zotero_integration':payload}); _start_cache_sync()
-        return jsonify(ok=True,message='Zotero collection sets saved',**_zotero_integration_snapshot(agent))
-    except Exception as exc:return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
+        lib = _lib()
+        tops = {c['collection_key'] for c in lib.list_collections() if not c.get('parent_key')}
+        inbox = str((role_sets.get('inbox') or [data.get('inbox_key') or ''])[0] or '').strip()
+        if inbox and inbox not in tops:
+            return jsonify(ok=False, message='Inbox must reference a top-level folder'), 400
+        cleaned = {'inbox': [inbox] if inbox else []}
+        clean_defaults = {}
+        for role in ('research', 'methods', 'review', 'projects'):
+            vals = list(dict.fromkeys(str(x).strip() for x in (role_sets.get(role) or []) if str(x).strip()))
+            if any(k not in tops for k in vals):
+                return jsonify(ok=False, message=f'{role} contains an invalid top-level folder'), 400
+            cleaned[role] = vals
+            d = str(defaults.get(role) or '').strip()
+            if d and d not in vals:
+                return jsonify(ok=False, message=f'{role} default destination must be selected in that role'), 400
+            if vals:
+                clean_defaults[role] = d or vals[0]
+        payload = {
+            'role_sets': cleaned,
+            'role_defaults': clean_defaults,
+            'inbox_key': inbox,
+            'sync_status_tags': bool(data.get('sync_status_tags', True)),
+        }
+        write_settings({'library_roles': payload, 'zotero_integration': payload})
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message='Library folder roles saved', **_zotero_integration_snapshot())
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
 
 @app.get("/settings")
 def get_settings():
@@ -1574,121 +1334,104 @@ def knowledge_find():
 
 @app.post("/knowledge/enrich-metadata")
 def knowledge_enrich_metadata():
-    """Fill missing abstract/DOI using metadata APIs only. Never uses an LLM or PDF text.
-
-    Zotero item versions are optimistic-concurrency tokens. We always fetch a fresh item
-    immediately before writing and retry a single time on HTTP 412/version conflicts.
-    Only missing enrichment fields are merged; collections/tags/other user edits are never
-    copied from the dashboard cache back into Zotero.
-    """
-    data=request.get_json(silent=True) or {}
-    collection_key=str(data.get("collection_key") or "").strip() or None
-    include_subcollections=bool(data.get("include_subcollections",True))
-
-    def is_version_conflict(exc):
-        text=(type(exc).__name__+" "+str(exc)).lower()
-        return ("preconditionfailed" in text or "precondition failed" in text or
-                "code: 412" in text or "status 412" in text or "http 412" in text)
-
-    def merge_missing_fields(fresh_item, found):
-        d=(fresh_item or {}).get("data",{})
-        changed=[]
-        if not str(d.get("abstractNote") or "").strip() and found.get("abstract"):
-            d["abstractNote"]=found["abstract"]
-            changed.append("abstract")
-        if not str(d.get("DOI") or "").strip() and found.get("doi"):
-            d["DOI"]=found["doi"]
-            changed.append("DOI")
-        return changed
-
+    """Fill missing abstract/DOI/PMID using metadata APIs only. Never uses an LLM or PDF text."""
+    data = request.get_json(silent=True) or {}
+    collection_key = str(data.get("collection_key") or "").strip() or None
+    include_subcollections = bool(data.get("include_subcollections", True))
     try:
-        cache=_read_dashboard_cache()
-        items=list((cache.get("items") or {}).values())
+        cache = _read_dashboard_cache()
+        items = list((cache.get("items") or {}).values())
         if collection_key:
-            wanted=set()
-            def walk(nodes,active=False):
+            wanted = set()
+            def walk(nodes, active=False):
                 for n in nodes or []:
-                    here=active or n.get("key")==collection_key
-                    if here: wanted.add(n.get("key"))
-                    walk(n.get("children") or [],here if include_subcollections else False)
-            if include_subcollections: walk(cache.get("tree") or [])
-            else: wanted={collection_key}
-            items=[r for r in items if wanted.intersection(set(r.get("collection_keys") or []))]
+                    here = active or n.get("key") == collection_key
+                    if here:
+                        wanted.add(n.get("key"))
+                    walk(n.get("children") or [], here if include_subcollections else False)
+            if include_subcollections:
+                walk(cache.get("tree") or [])
+            else:
+                wanted = {collection_key}
+            items = [r for r in items if wanted.intersection(set(r.get("collection_keys") or []))]
 
-        targets=[r for r in items if not str(r.get("abstract") or "").strip() or not str(r.get("doi") or "").strip()]
-        agent=load_agent()
-        updated=[]; unchanged=[]; failed=[]
-        conflict_retried=0; conflict_resolved=0
+        targets = [r for r in items if not str(r.get("abstract") or "").strip() or not str(r.get("doi") or "").strip()]
+        lib = _lib()
+        updated = []
+        unchanged = []
+        failed = []
 
         for r in targets:
-            key=str(r.get("key") or "").strip()
-            title=str(r.get("title") or "").strip()
+            key = str(r.get("key") or "").strip()
+            title = str(r.get("title") or "").strip()
             if not key or not title:
                 continue
             try:
-                found=enrich_metadata(title,str(r.get("doi") or "").strip())
+                found = enrich_metadata(title, str(r.get("doi") or "").strip())
                 if not found:
-                    unchanged.append({"key":key,"title":title,"reason":"No confident metadata match"})
+                    unchanged.append({"key": key, "title": title, "reason": "No confident metadata match"})
                     continue
-
-                # IMPORTANT: never update the stale object represented by dashboard_cache.json.
-                fresh=agent.zot.item(key)
-                if not fresh or not fresh.get("data"):
-                    failed.append({"key":key,"title":title,"reason":"Zotero item not found"})
+                cur = lib.get_item(key)
+                if not cur:
+                    failed.append({"key": key, "title": title, "reason": "Item not found in local library"})
                     continue
-                changed=merge_missing_fields(fresh,found)
+                patch = {}
+                changed = []
+                if not str(cur.get("abstract") or "").strip() and found.get("abstract"):
+                    patch["abstract"] = found["abstract"]
+                    changed.append("abstract")
+                if not str(cur.get("doi") or "").strip() and found.get("doi"):
+                    patch["doi"] = found["doi"]
+                    changed.append("DOI")
+                if not str(cur.get("pmid") or "").strip() and found.get("pmid"):
+                    patch["pmid"] = found["pmid"]
+                    changed.append("PMID")
                 if not changed:
-                    unchanged.append({"key":key,"title":title,"reason":"Already complete or nothing missing was available"})
+                    unchanged.append({"key": key, "title": title, "reason": "Already complete or nothing missing was available"})
                     continue
-
-                retried=False
-                try:
-                    agent.zot.update_item(fresh)
-                except Exception as exc:
-                    if not is_version_conflict(exc):
-                        raise
-                    # Another Zotero write won the race. Fetch the latest version, merge only
-                    # fields that are still missing, then retry ONCE.
-                    conflict_retried += 1
-                    retried=True
-                    fresh=agent.zot.item(key)
-                    if not fresh or not fresh.get("data"):
-                        raise RuntimeError("Zotero item disappeared while resolving version conflict")
-                    changed=merge_missing_fields(fresh,found)
-                    if changed:
-                        agent.zot.update_item(fresh)  # one retry only
-                    else:
-                        # The competing write may itself have filled the metadata.
-                        unchanged.append({"key":key,"title":title,"reason":"Metadata was filled by another Zotero update during conflict resolution"})
-                        conflict_resolved += 1
-                        continue
-
-                if retried:
-                    conflict_resolved += 1
-                updated.append({"key":key,"title":title,"fields":changed,"source":found.get("source"),"match":round(float(found.get("match",0))*100,1),"conflict_retried":retried})
+                lib.update_item(key, patch)
+                updated.append({
+                    "key": key,
+                    "title": title,
+                    "fields": changed,
+                    "source": found.get("source"),
+                    "match": round(float(found.get("match", 0)) * 100, 1),
+                })
             except Exception as exc:
-                failed.append({"key":key,"title":title,"reason":f"{type(exc).__name__}: {exc}"})
+                failed.append({"key": key, "title": title, "reason": f"{type(exc).__name__}: {exc}"})
                 try:
-                    with open(BASE_DIR/"agent.log","a",encoding="utf-8") as f:
-                        f.write("\nMETADATA ENRICHMENT ITEM ERROR "+key+"\n"+traceback.format_exc()+"\n")
+                    with open(BASE_DIR / "agent.log", "a", encoding="utf-8") as f:
+                        f.write("\nMETADATA ENRICHMENT ITEM ERROR " + key + "\n" + traceback.format_exc() + "\n")
                 except Exception:
                     pass
 
-        if updated or conflict_resolved:
-            _start_cache_sync()
-        already_complete=max(0,len(items)-len(targets))
-        msg=(f"Metadata enrichment: {len(items)} papers scanned · {already_complete} complete · {len(targets)} searched · {len(updated)} enriched · "
-             f"{conflict_retried} conflict retried · "
-             f"{len(failed)} failed · 0 LLM calls")
-        return jsonify(ok=True,checked=len(targets),updated=len(updated),already_complete=already_complete,
-                       conflict_retried=conflict_retried,conflict_resolved=conflict_resolved,
-                       failed=len(failed),items=updated,unchanged=unchanged,failures=failed,message=msg)
+        if updated:
+            _refresh_dashboard_snapshot()
+        already_complete = max(0, len(items) - len(targets))
+        msg = (
+            f"Metadata enrichment: {len(items)} papers scanned · {already_complete} complete · "
+            f"{len(targets)} searched · {len(updated)} enriched · {len(failed)} failed · 0 LLM calls"
+        )
+        return jsonify(
+            ok=True,
+            checked=len(targets),
+            updated=len(updated),
+            already_complete=already_complete,
+            conflict_retried=0,
+            conflict_resolved=0,
+            failed=len(failed),
+            items=updated,
+            unchanged=unchanged,
+            failures=failed,
+            message=msg,
+        )
     except Exception as exc:
         try:
-            with open(BASE_DIR/"agent.log","a",encoding="utf-8") as f:
-                f.write("\nMETADATA ENRICHMENT ERROR\n"+traceback.format_exc()+"\n")
-        except Exception: pass
-        return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+            with open(BASE_DIR / "agent.log", "a", encoding="utf-8") as f:
+                f.write("\nMETADATA ENRICHMENT ERROR\n" + traceback.format_exc() + "\n")
+        except Exception:
+            pass
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
 
 
 def _norm_title(v):
@@ -1810,9 +1553,9 @@ def knowledge_ask():
             for i,r in enumerate(rows,1):
                 names='; '.join(x for x in _anames(r) if x)
                 lines.append(f"[{i}] **{r.get('title','Untitled')}** ({r.get('year','')})" + (f" — {names}" if names else ''))
-            if lang=='chinese': answer=f"在当前文献库范围内，按 Zotero 作者元数据匹配到 **{len(rows)}** 篇 {who} 的论文：\n\n"+'\n'.join(lines)
-            else: answer=f"I found **{len(rows)}** paper(s) by {who} in the current library scope using Zotero author metadata:\n\n"+'\n'.join(lines)
-            sources=[{"n":i+1,"key":r.get("key"),"title":r.get("title"),"year":r.get("year"),"evidence":"Zotero author metadata","relevance":100,"has_pdf":r.get("has_pdf"),"authors":r.get('authors') or []} for i,r in enumerate(rows)]
+            if lang=='chinese': answer=f"在当前本地文献库范围内，按作者元数据匹配到 **{len(rows)}** 篇 {who} 的论文：\n\n"+'\n'.join(lines)
+            else: answer=f"I found **{len(rows)}** paper(s) by {who} in the current library scope using author metadata:\n\n"+'\n'.join(lines)
+            sources=[{"n":i+1,"key":r.get("key"),"title":r.get("title"),"year":r.get("year"),"evidence":"author metadata","relevance":100,"has_pdf":r.get("has_pdf"),"authors":r.get('authors') or []} for i,r in enumerate(rows)]
             return jsonify(ok=True,answer=answer,sources=sources,retrieved=len(rows),gemini_calls=0,**stats)
         # Conversation memory is deliberately compact: prior Q/A excerpts + cited keys/titles only. No old abstracts are resent.
         db=_knowledge_sessions_read(); sid=str(data.get('session_id') or '').strip(); session=db.get(sid)
@@ -1933,32 +1676,23 @@ def process():
 
 @app.post("/process/manual")
 def process_manual():
-    """Explicit Paper View analysis. Collection membership is never a prerequisite."""
-    data=request.get_json(silent=True) or {}
-    requested=str(data.get("item_key") or "").strip()
-    force=bool(data.get("force",False))
+    """Explicit Paper View analysis using the local SQLite library and PDF storage."""
+    data = request.get_json(silent=True) or {}
+    requested = str(data.get("item_key") or "").strip()
+    force = bool(data.get("force", False))
     if not requested:
-        return jsonify(ok=False,message="item_key is required"),400
-    cache=_read_dashboard_cache(); canonical=(cache.get('aliases') or {}).get(requested,requested)
-    row=(cache.get('items') or {}).get(canonical)
-    if not row:
-        return jsonify(ok=False,message="Paper is not available in the Library cache. Sync Library and retry."),404
-    key=_resolve_cached_key(cache,canonical,prefer_pdf=True)
-    # Validate against Zotero now so a stale cache cannot create a silent no-op.
-    try:
-        agent=load_agent(); item=agent.zot.item(key)
-        if not item or not item.get('data'):
-            return jsonify(ok=False,message="Zotero item is no longer available. Sync Library and retry."),404
-        pdf=agent.find_pdf_attachment(key)
-        if not pdf:
-            return jsonify(ok=False,message="No PDF attachment is available on the Zotero record selected for analysis."),409
-    except Exception as exc:
-        return jsonify(ok=False,message=f"Could not validate the paper before analysis: {type(exc).__name__}: {exc}"),500
-    mode='resummarize' if force else 'manual_process'
-    if not start_job(mode,key,force):
-        return jsonify(ok=False,message="Another analysis job is already running"),409
-    # Return the resolved Zotero key so the UI can show what actually started.
-    return jsonify(ok=True,message="Manual analysis started",item_key=key,requested_key=requested,force=force)
+        return jsonify(ok=False, message="item_key is required"), 400
+    lib = _lib()
+    item = lib.get_item(requested)
+    if not item:
+        return jsonify(ok=False, message="Paper is not available in the local library."), 404
+    pdf = lib.get_primary_pdf(requested)
+    if not pdf:
+        return jsonify(ok=False, message="No local PDF attachment is available for this paper."), 409
+    mode = 'resummarize' if force else 'manual_process'
+    if not start_job(mode, requested, force):
+        return jsonify(ok=False, message="Another analysis job is already running"), 409
+    return jsonify(ok=True, message="Manual analysis started", item_key=requested, requested_key=requested, force=force)
 
 
 @app.post("/process/abstract")
@@ -1990,7 +1724,7 @@ def item_details(item_key):
             pp=prefix+[n.get('name','')]; paths[n.get('key')]=' -> '.join(pp); walk(n.get('children') or [],pp)
     walk(x.get('tree') or [])
     locs=[paths.get(k,k) for k in row.get('collection_keys',[]) if k in paths]
-    fields=('key','title','year','published','date_added','doi','url','abstract','summarized','has_pdf','authors','tags')
+    fields=('key','title','year','published','date_added','journal','doi','pmid','arxiv_id','url','abstract','user_notes','summarized','has_pdf','authors','tags')
     return jsonify(ok=True,item={k:row.get(k) for k in fields},locations=locs,has_card=bool(row.get('card')))
 
 @app.get('/item/<item_key>/memory')
@@ -2005,7 +1739,7 @@ def item_memory(item_key):
             pp=prefix+[n.get('name','')]; paths[n.get('key')]=' -> '.join(pp); walk(n.get('children') or [],pp)
     walk(x.get('tree') or [])
     locs=[paths.get(k,k) for k in row.get('collection_keys',[]) if k in paths]
-    try: inbox_key=_zotero_role_map(load_agent()).get('inbox')
+    try: inbox_key=_lib().get_inbox_key(read_settings())
     except Exception: inbox_key=None
     in_inbox=bool(inbox_key and inbox_key in set(row.get('collection_keys') or []))
     comparisons=[]; cdb=_json_read(COMPARISONS_FILE,{})
@@ -2040,7 +1774,7 @@ def item_memory(item_key):
     return jsonify(ok=True,paper_id=pid,item={
         'key':item_key,'title':row.get('title','Untitled'),'year':row.get('year',''),'published':row.get('published',''),
         'date_added':row.get('date_added',''),'doi':row.get('doi',''),'url':row.get('url',''),'abstract':row.get('abstract',''),
-        'authors':row.get('authors') or [],'tags':row.get('tags') or [],
+        'authors':row.get('authors') or [],'tags':row.get('tags') or [],'journal':row.get('journal',''),'pmid':row.get('pmid',''),'arxiv_id':row.get('arxiv_id',''),'user_notes':row.get('user_notes',''),
         'has_pdf':has_pdf,'has_card':has_card,'card_evidence':evidence_level,'locations':locs,'in_inbox':in_inbox,
         'classifications':mem.get('classifications') or {},'card':row.get('card'),'zotero_keys':row.get('zotero_keys') or [item_key],'duplicate_count':int(row.get('duplicate_count') or 1)
     },activity=activity,comparisons=comparisons,related_count=related_count,next_action=next_action)
@@ -2057,181 +1791,431 @@ def library_tags():
 
 @app.post('/item/<item_key>/tag')
 def item_tag_update(item_key):
-    """Add/remove a Zotero-native tag using fresh version-aware writes."""
-    data=request.get_json(silent=True) or {}; tag=str(data.get('tag') or '').strip(); action=str(data.get('action') or 'add').lower()
-    if not tag:return jsonify(ok=False,message='Tag is required'),400
-    if action not in ('add','remove'):return jsonify(ok=False,message='Action must be add or remove'),400
-    cache=_read_dashboard_cache(); canonical=(cache.get('aliases') or {}).get(item_key,item_key); row=(cache.get('items') or {}).get(canonical)
-    if not row:return jsonify(ok=False,message='Paper is not available in the Library cache'),404
-    agent=load_agent(); keys=row.get('zotero_keys') or [row.get('action_key') or canonical]; changed=0
-    def mutate(d):
-        nonlocal changed
-        tags=list(d.get('tags') or []); names=[str(x.get('tag') or '') for x in tags if isinstance(x,dict)]
-        if action=='add':
-            if any(x.lower()==tag.lower() for x in names): return False
-            tags.append({'tag':tag}); d['tags']=tags; changed+=1; return True
-        kept=[x for x in tags if not (isinstance(x,dict) and str(x.get('tag') or '').lower()==tag.lower())]
-        if len(kept)==len(tags): return False
-        d['tags']=kept; changed+=1; return True
+    """Add or remove a local tag in SQLite item_tags."""
+    data = request.get_json(silent=True) or {}
+    tag = str(data.get('tag') or '').strip()
+    action = str(data.get('action') or 'add').lower()
+    if not tag:
+        return jsonify(ok=False, message='Tag is required'), 400
+    if action not in ('add', 'remove'):
+        return jsonify(ok=False, message='Action must be add or remove'), 400
     try:
-        for zk in keys: _update_zotero_item_fresh(agent,zk,mutate,retries=1)
-        # Local-first: logical view reflects the union immediately.
-        current=[x for x in row.get('tags') or [] if isinstance(x,dict)]
-        if action=='add' and not any(str(x.get('tag') or '').lower()==tag.lower() for x in current): current.append({'tag':tag})
-        if action=='remove': current=[x for x in current if str(x.get('tag') or '').lower()!=tag.lower()]
-        row['tags']=current; cache['updated_at']=datetime.now().isoformat(timespec='seconds'); _write_dashboard_cache(cache); _schedule_cache_reconcile()
-        return jsonify(ok=True,action=action,tag=tag,tags=current,updated_records=len(keys))
-    except Exception as exc:return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
+        lib = _lib()
+        tags = lib.add_tag(item_key, tag) if action == 'add' else lib.remove_tag(item_key, tag)
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, action=action, tag=tag, tags=tags, updated_records=1)
+    except KeyError:
+        return jsonify(ok=False, message='Paper not found in local library'), 404
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
 
 @app.get('/library/needs-attention')
 def library_needs_attention():
-    """Small actionable queue. A paper may appear in more than one group."""
-    x=_read_dashboard_cache()
-    try: inbox_key=_zotero_role_map(load_agent()).get('inbox')
-    except Exception: inbox_key=None
-    groups={'pdf':[],'analysis':[],'filing':[],'upgrade':[]}
-    for key,r in (x.get('items') or {}).items():
-        card=r.get('card') or {}; has_card=bool(card); has_pdf=bool(r.get('has_pdf')); abstract_ok=len(str(r.get('abstract') or '').strip())>=80
-        base={'key':key,'title':r.get('title','Untitled'),'year':r.get('year',''),'has_pdf':has_pdf,'has_card':has_card}
-        # One paper, one next action. Priority keeps the queue understandable.
+    """Small actionable queue. Each paper appears under its single next step."""
+    x = _read_dashboard_cache()
+    try:
+        inbox_key = _lib().get_inbox_key(read_settings())
+    except Exception:
+        inbox_key = None
+    groups = {'pdf': [], 'analysis': [], 'filing': [], 'upgrade': []}
+    for key, r in (x.get('items') or {}).items():
+        card = r.get('card') or {}
+        has_card = bool(card)
+        has_pdf = bool(r.get('has_pdf'))
+        base = {'key': key, 'title': r.get('title', 'Untitled'), 'year': r.get('year', ''), 'has_pdf': has_pdf, 'has_card': has_card}
         if not has_pdf:
             groups['pdf'].append(base)
-        elif has_card and str(card.get('evidence_level') or '')=='abstract':
+        elif has_card and str(card.get('evidence_level') or '') == 'abstract':
             groups['upgrade'].append(base)
         elif not has_card:
             groups['analysis'].append(base)
         elif inbox_key and inbox_key in set(r.get('collection_keys') or []):
             groups['filing'].append(base)
-    for rows in groups.values(): rows.sort(key=lambda z:z['title'].lower())
-    unique=set(); [unique.add(r['key']) for rows in groups.values() for r in rows]
-    return jsonify(ok=True,count=len(unique),groups=groups,counts={k:len(v) for k,v in groups.items()})
+    for rows in groups.values():
+        rows.sort(key=lambda z: z['title'].lower())
+    unique = set()
+    for rows in groups.values():
+        for r in rows:
+            unique.add(r['key'])
+    return jsonify(ok=True, count=len(unique), groups=groups, counts={k: len(v) for k, v in groups.items()})
+
 
 @app.get('/library/needs-filing')
 def library_needs_filing():
-    x=library_needs_attention().get_json(); rows=(x.get('groups') or {}).get('filing') or []
-    return jsonify(ok=True,count=len(rows),items=rows)
+    x = library_needs_attention().get_json()
+    rows = (x.get('groups') or {}).get('filing') or []
+    return jsonify(ok=True, count=len(rows), items=rows)
+
 
 @app.get("/collections")
 def collections():
     try:
-        agent=load_agent(); return jsonify(ok=True,collections=collection_catalog(agent))
-    except Exception as exc: return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+        return jsonify(ok=True, collections=_lib().collection_catalog(read_settings()))
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
 
 @app.get("/library/tree")
 def library_tree():
-    x=_read_dashboard_cache()
-    return jsonify(ok=True,tree=x.get('tree',[]),cached=True,syncing=_cache_syncing,updated_at=x.get('updated_at'))
+    x = _read_dashboard_cache()
+    return jsonify(ok=True, tree=x.get('tree', []), cached=True, syncing=False, updated_at=x.get('updated_at'))
+
 
 @app.get("/item/<item_key>/locations")
 def item_locations(item_key):
-    x=_read_dashboard_cache(); item_key=(x.get('aliases') or {}).get(item_key,item_key); row=(x.get('items') or {}).get(item_key)
-    if not row: return jsonify(ok=False,message='Item not cached yet'),404
-    keys=row.get('collection_keys',[])
+    x = _read_dashboard_cache()
+    row = (x.get('items') or {}).get(item_key)
+    if not row:
+        return jsonify(ok=False, message='Item not found'), 404
+    keys = row.get('collection_keys', [])
     try:
-        agent=load_agent(); inbox_key=_zotero_role_map(agent).get('inbox')
+        inbox_key = _lib().get_inbox_key(read_settings())
     except Exception:
-        inbox_key=None
-    return jsonify(ok=True,item_key=item_key,collection_keys=keys,in_inbox=bool(inbox_key and inbox_key in keys),cached=True)
+        inbox_key = None
+    return jsonify(ok=True, item_key=item_key, collection_keys=keys, in_inbox=bool(inbox_key and inbox_key in keys), cached=True)
+
 
 @app.post("/filing")
 def filing():
-    data=request.get_json(silent=True) or {}; item_key=data.get("item_key"); selected=list(dict.fromkeys(data.get("collection_keys") or [])); remove_inbox=bool(data.get("remove_inbox",False))
-    if not item_key: return jsonify(ok=False,message="item_key is required"),400
+    data = request.get_json(silent=True) or {}
+    item_key = data.get("item_key")
+    selected = list(dict.fromkeys(data.get("collection_keys") or []))
+    remove_inbox = bool(data.get("remove_inbox", False))
+    if not item_key:
+        return jsonify(ok=False, message="item_key is required"), 400
     try:
-        cache=_read_dashboard_cache(); canonical=(cache.get('aliases') or {}).get(item_key,item_key); logical=(cache.get('items') or {}).get(canonical)
-        agent=load_agent(); valid={x["key"]:x for x in collection_catalog(agent)}; selected=[k for k in selected if k in valid]
-        inbox_key=_zotero_role_map(agent).get('inbox')
-        if remove_inbox and inbox_key:
-            selected=[k for k in selected if k!=inbox_key]
-            if not selected:
-                return jsonify(ok=False,message="Cannot remove the configured Inbox until at least one destination is selected."),409
-        # Zotero is authoritative. Preserve every unmanaged collection and mutate only the
-        # managed role tree, using fresh-read/version-aware writes to avoid 412 conflicts.
-        zotero_keys=(logical or {}).get('zotero_keys') or [item_key]
-        updated=[]; managed=set(valid)
-        for zk in zotero_keys:
-            def mutate(data):
-                current=list(data.get('collections',[]) or []); unmanaged=[k for k in current if k not in managed]
-                target=list(dict.fromkeys(unmanaged+selected))
-                if target==current: return False
-                data['collections']=target; return True
-            _update_zotero_item_fresh(agent,zk,mutate,retries=1); updated.append(zk)
-        if not updated: return jsonify(ok=False,message="Item not found"),404
-        # Local-first consistency: UI changes now; one debounced full reconciliation follows later.
-        _patch_cached_locations(canonical,selected)
-        _schedule_cache_reconcile()
-        return jsonify(ok=True,message="Paper locations updated",collection_keys=selected,updated_records=len(updated),cache_updated=True,reconcile_scheduled=True)
-    except Exception as exc: return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+        final_cols = _lib().set_item_collections(item_key, selected, remove_inbox=remove_inbox, settings=read_settings())
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message="Paper locations updated", collection_keys=final_cols, updated_records=1, cache_updated=True)
+    except KeyError:
+        return jsonify(ok=False, message="Item not found"), 404
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 409
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
 
 @app.post("/collections/create")
 def create_collection():
-    data=request.get_json(silent=True) or {}; name=str(data.get("name") or "").strip(); parent=data.get("parent_key") or None
-    if not name: return jsonify(ok=False,message="Collection name is required"),400
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    parent = data.get("parent_key") or None
+    role = str(data.get("role") or "").strip()
+    if not name:
+        return jsonify(ok=False, message="Folder name is required"), 400
     try:
-        agent=load_agent(); valid={x["key"]:x for x in collection_catalog(agent)}
-        if parent and parent not in valid: return jsonify(ok=False,message="Parent must be inside a configured Zotero role collection"),400
-        if not parent and not name[0].isdigit(): return jsonify(ok=False,message="New top-level collection must start with a digit"),400
-        payload={"name":name};
-        if parent: payload["parentCollection"]=parent
-        result=agent.zot.create_collections([payload]); _start_cache_sync(); return jsonify(ok=True,message=f"Created collection: {name}",result=result)
-    except Exception as exc: return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+        created = _lib().create_collection(name, parent_key=parent, role=role)
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message=f"Created folder: {name}", key=created["key"], collection=created)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
 
 @app.post("/collections/create-path")
 def create_collection_path():
-    data=request.get_json(silent=True) or {}; raw=str(data.get("path") or "").strip(); item_key=data.get("item_key"); parts=[p.strip() for p in raw.replace("→","->").split("->") if p.strip()]
-    if not parts or not parts[0][0].isdigit(): return jsonify(ok=False,message="Recommended path must begin with a numeric root"),400
+    data = request.get_json(silent=True) or {}
+    raw = str(data.get("path") or "").strip()
+    if not raw:
+        return jsonify(ok=False, message="Folder path is required"), 400
     try:
-        agent=load_agent()
-        for _ in range(len(parts)+2):
-            catalog=collection_catalog(agent); exact={x["path"]:x for x in catalog}; current=parts[0]
-            if current not in exact:
-                # Saved Zotero collection keys define roles. Prefix matching is only a legacy
-                # bridge for old Research Cards created before role mapping existed.
-                import re
-                m=re.match(r"^(\d{2})(?:[_\- &]|$)", current); prefix=m.group(1) if m else ""
-                role=next((r for r,p in ZOTERO_ROLE_PREFIX.items() if p==prefix),None)
-                role_key=_zotero_role_map(agent).get(role) if role else None
-                root=next((x for x in catalog if x.get('key')==role_key),None)
-                if root:
-                    current=root['name']; parts[0]=current
-                else:
-                    return jsonify(ok=False,message=f"Recommended root is not mapped in Settings → Zotero Integration: {parts[0]}"),400
-            parent=exact[current]["key"]; created=False
-            for name in parts[1:]:
-                nxt=current+" -> "+name
-                if nxt in exact: parent=exact[nxt]["key"]; current=nxt; continue
-                agent.zot.create_collections([{"name":name,"parentCollection":parent}]); created=True; break
-            if not created:
-                # IMPORTANT: folder creation has no paper-placement side effect.  The browser
-                # receives the real collection key, adds it to locationSet, and /filing is the
-                # single transaction that changes paper membership.  This prevents a later
-                # Save locations call from accidentally undoing a just-created destination.
-                return jsonify(ok=True,message=f"Ready: {current}",key=parent,path=current)
-        return jsonify(ok=False,message="Could not create path"),500
-    except Exception as exc: return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
+        res = _lib().create_collection_path(raw, settings=read_settings())
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message=f"Ready: {res['path']}", key=res['key'], path=res['path'])
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
 
-
-
-# ============================================================
-# COLLECTION RENAME + MANUAL PDF RECOVERY
-# ============================================================
 
 @app.post('/collections/rename')
 def rename_collection():
-    data=request.get_json(silent=True) or {}; key=str(data.get('key') or ''); name=str(data.get('name') or '').strip()
-    if not key or not name: return jsonify(ok=False,message='Collection key and new name are required'),400
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('key') or '')
+    name = str(data.get('name') or '').strip()
+    if not key or not name:
+        return jsonify(ok=False, message='Folder key and new name are required'), 400
     try:
-        agent=load_agent(); valid={x['key']:x for x in collection_catalog(agent)}
-        if key not in valid: return jsonify(ok=False,message='Collection is outside the managed numeric roots'),404
-        # Zotero collections are updated with their collection JSON object.
-        coll=next((c for c in agent.get_all_collections() if c.get('data',{}).get('key')==key),None)
-        if not coll: return jsonify(ok=False,message='Collection not found'),404
-        coll['data']['name']=name
-        agent.zot.update_collection(coll)
-        _patch_cached_collection_name(key,name)
-        _schedule_cache_reconcile()
-        return jsonify(ok=True,message=f'Renamed to {name}')
-    except Exception as exc: return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
+        _lib().rename_collection(key, name)
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message=f'Renamed to {name}')
+    except KeyError:
+        return jsonify(ok=False, message='Folder not found'), 404
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.delete('/collections/<collection_key>')
+def delete_collection_api(collection_key):
+    """Safely delete a folder without deleting papers; orphaned papers move to Inbox."""
+    try:
+        res = _lib().delete_collection(collection_key, settings=read_settings())
+        _refresh_dashboard_snapshot()
+        moved = len(res.get('moved_to_inbox') or [])
+        msg = f"Deleted folder ({len(res['deleted_keys'])} removed)"
+        if moved:
+            msg += f" · moved {moved} paper(s) to Inbox"
+        return jsonify(ok=True, message=msg, **res)
+    except KeyError:
+        return jsonify(ok=False, message='Folder not found'), 404
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+# ============================================================
+# LOCAL-FIRST LIBRARY CRUD & PDF ENDPOINTS
+# ============================================================
+
+@app.post('/library/add')
+def library_add_item():
+    """Add a paper via DOI / arXiv ID / PMID lookup or manual fields, with optional OA PDF fetch."""
+    data = request.get_json(silent=True) or {}
+    raw_id = str(data.get('identifier') or '').strip()
+    doi = normalize_doi(data.get('doi') or '')
+    arxiv_id = normalize_arxiv(data.get('arxiv_id') or '')
+    pmid = normalize_pmid(data.get('pmid') or '')
+    if raw_id:
+        parsed = parse_identifier(raw_id)
+        doi = doi or parsed.get('doi', '')
+        arxiv_id = arxiv_id or parsed.get('arxiv_id', '')
+        pmid = pmid or parsed.get('pmid', '')
+
+    fetch_meta = bool(data.get('fetch_metadata', bool(doi or arxiv_id or pmid)))
+    auto_pdf = bool(data.get('fetch_pdf', False))
+    collection_keys = data.get('collection_keys') or []
+    tags = data.get('tags') or []
+
+    meta = {
+        'title': str(data.get('title') or '').strip(),
+        'authors': data.get('authors') or [],
+        'year': str(data.get('year') or '').strip(),
+        'published': str(data.get('published') or '').strip(),
+        'journal': str(data.get('journal') or '').strip(),
+        'doi': doi,
+        'arxiv_id': arxiv_id,
+        'pmid': pmid,
+        'url': str(data.get('url') or '').strip(),
+        'abstract': str(data.get('abstract') or '').strip(),
+        'user_notes': str(data.get('user_notes') or '').strip(),
+        'item_type': str(data.get('item_type') or 'journalArticle').strip() or 'journalArticle',
+    }
+    source_origin = 'manual'
+    if doi:
+        source_origin = 'doi'
+    elif arxiv_id:
+        source_origin = 'arxiv'
+    elif pmid:
+        source_origin = 'pmid'
+
+    if fetch_meta and (doi or arxiv_id or pmid):
+        fetched = fetch_metadata_by_identifier(doi=doi, arxiv_id=arxiv_id, pmid=pmid)
+        if fetched:
+            for k in ('title', 'authors', 'year', 'published', 'journal', 'doi', 'pmid', 'arxiv_id', 'url', 'abstract'):
+                val = fetched.get(k)
+                if val and not meta.get(k):
+                    meta[k] = val
+        elif not meta['title']:
+            return jsonify(ok=False, message='Could not fetch metadata for the provided identifier. Please enter a title manually.'), 404
+
+    if not meta['title']:
+        return jsonify(ok=False, message='Title or a resolvable DOI / arXiv ID / PMID is required'), 400
+
+    try:
+        lib = _lib()
+        item, is_dup = lib.add_item(
+            meta,
+            collection_keys=collection_keys,
+            tags=tags,
+            source_origin=source_origin,
+            deduplicate=True,
+            settings=read_settings(),
+        )
+        pdf_attached = False
+        pdf_source = ''
+        if auto_pdf and not item.get('has_pdf'):
+            try:
+                contact = str((read_settings().get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
+                cands = pdf_oa_candidates(item, contact)
+                path, prov = pdf_download_candidates(item, cands, _download_dir())
+                if path:
+                    lib.attach_pdf(item['key'], path, source=(prov or {}).get('source', 'oa_recovery'), original_filename=path.name, settings=read_settings())
+                    pdf_attached = True
+                    pdf_source = (prov or {}).get('source', 'OA')
+                    item = lib.get_item(item['key'])
+            except Exception:
+                pass
+        _refresh_dashboard_snapshot()
+        msg = 'Duplicate paper detected; merged into existing record' if is_dup else f"Added: {item['title']}"
+        if pdf_attached:
+            msg += f" · PDF attached ({pdf_source})"
+        return jsonify(ok=True, message=msg, item=item, item_key=item['key'], duplicate=is_dup, pdf_attached=pdf_attached)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.post('/library/upload-pdf')
+def library_upload_pdf():
+    """Upload one or more PDF files, extract metadata from pages 1-2, enrich online, and add to local library."""
+    files = request.files.getlist('files') or request.files.getlist('file')
+    if not files:
+        return jsonify(ok=False, message='Please select at least one PDF file'), 400
+    raw_cols = request.form.get('collection_keys', '').strip()
+    collection_keys = [x.strip() for x in raw_cols.split(',') if x.strip()] if raw_cols else []
+    online_lookup = str(request.form.get('online_lookup', 'true')).lower() not in ('0', 'false', 'no')
+
+    lib = _lib()
+    storage_dir = lib.get_pdf_storage_dir(read_settings())
+    results = []
+    errors = []
+
+    for f in files:
+        fname = str(f.filename or 'paper.pdf').strip() or 'paper.pdf'
+        if not fname.lower().endswith('.pdf'):
+            errors.append({'filename': fname, 'error': 'Only PDF files are supported'})
+            continue
+        tmp_path = storage_dir / f".upload_{int(time.time() * 1000)}_{safe_pdf_filename(fname)}"
+        try:
+            f.save(str(tmp_path))
+            if tmp_path.stat().st_size < 512:
+                tmp_path.unlink(missing_ok=True)
+                errors.append({'filename': fname, 'error': 'Uploaded file is empty or too small'})
+                continue
+            with open(tmp_path, 'rb') as fp:
+                if fp.read(4) != b'%PDF':
+                    tmp_path.unlink(missing_ok=True)
+                    errors.append({'filename': fname, 'error': 'File is not a valid PDF'})
+                    continue
+            meta = extract_pdf_metadata(tmp_path, fallback_filename=fname, online_lookup=online_lookup)
+            item, is_dup = lib.add_item(
+                meta,
+                collection_keys=collection_keys,
+                source_origin='pdf_upload',
+                deduplicate=True,
+                settings=read_settings(),
+            )
+            att = lib.attach_pdf(
+                item['key'],
+                tmp_path,
+                source='upload',
+                original_filename=fname,
+                storage_dir=storage_dir,
+                settings=read_settings(),
+            )
+            results.append({
+                'item_key': item['key'],
+                'title': item['title'],
+                'filename': fname,
+                'duplicate': is_dup,
+                'doi': item.get('doi', ''),
+                'page_count': att.get('page_count', 0),
+            })
+        except Exception as exc:
+            errors.append({'filename': fname, 'error': f'{type(exc).__name__}: {exc}'})
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
+
+    if results:
+        _refresh_dashboard_snapshot()
+    if not results and errors:
+        return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
+    msg = f"Uploaded {len(results)} PDF(s)"
+    if errors:
+        msg += f" · {len(errors)} failed"
+    return jsonify(ok=True, message=msg, results=results, errors=errors)
+
+
+@app.get('/item/<item_key>/pdf')
+def item_pdf_get(item_key):
+    """Serve the primary local PDF for inline browser viewing."""
+    pdf = _lib().get_primary_pdf(item_key)
+    if not pdf:
+        return jsonify(ok=False, message='No local PDF found for this paper'), 404
+    return send_file(pdf['abs_path'], mimetype='application/pdf', as_attachment=False, download_name=pdf.get('filename') or 'paper.pdf')
+
+
+@app.post('/item/<item_key>/pdf')
+def item_pdf_upload(item_key):
+    """Upload or replace the local PDF attached to an existing paper."""
+    lib = _lib()
+    item = lib.get_item(item_key)
+    if not item:
+        return jsonify(ok=False, message='Paper not found'), 404
+    f = request.files.get('file')
+    if not f:
+        return jsonify(ok=False, message='PDF file is required'), 400
+    fname = str(f.filename or 'paper.pdf').strip() or 'paper.pdf'
+    storage_dir = lib.get_pdf_storage_dir(read_settings())
+    tmp_path = storage_dir / f".replace_{int(time.time() * 1000)}_{safe_pdf_filename(fname)}"
+    try:
+        f.save(str(tmp_path))
+        att = lib.attach_pdf(
+            item_key,
+            tmp_path,
+            source='upload',
+            original_filename=fname,
+            storage_dir=storage_dir,
+            settings=read_settings(),
+        )
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message=f"PDF attached: {att['filename']}", attachment=att)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+
+
+@app.put('/item/<item_key>')
+def item_update_api(item_key):
+    """Edit metadata for a local paper."""
+    data = request.get_json(silent=True) or {}
+    try:
+        updated = _lib().update_item(item_key, data)
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message='Paper updated', item=updated)
+    except KeyError:
+        return jsonify(ok=False, message='Paper not found'), 404
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.delete('/item/<item_key>')
+def item_delete_api(item_key):
+    """Delete a local paper and its SQLite relations/cards/embeddings."""
+    delete_files = str(request.args.get('delete_files') or '').lower() in ('1', 'true', 'yes')
+    try:
+        removed = _lib().delete_item(item_key, delete_files=delete_files)
+        if not removed:
+            return jsonify(ok=False, message='Paper not found'), 404
+        clear_card_cache(item_key)
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, message='Paper deleted')
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+# ============================================================
+# MANUAL PDF RECOVERY
+# ============================================================
 
 def _openalex_pdf_url(meta):
     doi=str(meta.get('doi') or '').strip()
@@ -2268,24 +2252,49 @@ def _download_pdf_urls(meta, urls):
     return pdf_download_urls(meta, urls, _download_dir())
 
 def _recover_one_pdf(item_key):
-    cache=_read_dashboard_cache(); meta=(cache.get('items') or {}).get(item_key)
-    if not meta: return {'key':item_key,'ok':False,'status':'not-cached','message':'Item is not in the local Library cache'}
-    if meta.get('has_pdf'): return {'key':item_key,'ok':True,'status':'already-has-pdf','message':'PDF already attached'}
-    contact=str((read_settings().get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
-    candidates=pdf_oa_candidates(meta,contact)
-    path,provenance=pdf_download_candidates(meta,candidates,_download_dir())
-    source=provenance.get('source','') if provenance else ''
-    if not path: return {'key':item_key,'title':meta.get('title'),'ok':False,'status':'not-found','message':'No validated legal open-access PDF found','doi_url':('https://doi.org/'+str(meta.get('doi') or '')) if meta.get('doi') else '', 'checked_sources':list(dict.fromkeys(c.get('source') for c in candidates))}
+    cache = _read_dashboard_cache()
+    meta = (cache.get('items') or {}).get(item_key)
+    if not meta:
+        return {'key': item_key, 'ok': False, 'status': 'not-cached', 'message': 'Item is not in the local library'}
+    if meta.get('has_pdf'):
+        return {'key': item_key, 'ok': True, 'status': 'already-has-pdf', 'message': 'PDF already attached'}
+    contact = str((read_settings().get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
+    candidates = pdf_oa_candidates(meta, contact)
+    path, provenance = pdf_download_candidates(meta, candidates, _download_dir())
+    source = provenance.get('source', '') if provenance else ''
+    if not path:
+        return {
+            'key': item_key,
+            'title': meta.get('title'),
+            'ok': False,
+            'status': 'not-found',
+            'message': 'No validated legal open-access PDF found',
+            'doi_url': ('https://doi.org/' + str(meta.get('doi') or '')) if meta.get('doi') else '',
+            'checked_sources': list(dict.fromkeys(c.get('source') for c in candidates)),
+        }
     try:
-        agent=load_agent(); attached, attach_detail=_attach_local_pdf_best_effort(agent,item_key,path)
-        if not attached: return {'key':item_key,'title':meta.get('title'),'ok':False,'status':'attach-failed','message':f'PDF available from {source}, but Zotero attachment failed: {attach_detail}','path':str(path)}
-        auto_cfg=read_settings().get('automation') or {}
-        _patch_cached_paper_state(item_key,has_pdf=True)
-        _schedule_cache_reconcile()
-        if auto_cfg.get('auto_summary_after_accept',True): _auto_analyze_after_accept(item_key)
-        return {'key':item_key,'title':meta.get('title'),'ok':True,'status':'recovered','message':f'Recovered via {source}','path':str(path),'pdf_source':source,'pdf_version':(provenance or {}).get('version',''),'pdf_license':(provenance or {}).get('license',''),'summary_queued':bool(auto_cfg.get('auto_summary_after_accept',True))}
+        attached, attach_detail = pdf_attach_local(_lib(), item_key, path, BASE_DIR / 'agent.log', source=source or 'oa_recovery')
+        if not attached:
+            return {'key': item_key, 'title': meta.get('title'), 'ok': False, 'status': 'attach-failed', 'message': f'PDF available from {source}, but local attachment failed: {attach_detail}', 'path': str(path)}
+        auto_cfg = read_settings().get('automation') or {}
+        _refresh_dashboard_snapshot()
+        if auto_cfg.get('auto_summary_after_accept', True):
+            _auto_analyze_after_accept(item_key)
+        return {
+            'key': item_key,
+            'title': meta.get('title'),
+            'ok': True,
+            'status': 'recovered',
+            'message': f'Recovered via {source}',
+            'path': str(path),
+            'pdf_source': source,
+            'pdf_version': (provenance or {}).get('version', ''),
+            'pdf_license': (provenance or {}).get('license', ''),
+            'summary_queued': bool(auto_cfg.get('auto_summary_after_accept', True)),
+        }
     except Exception as exc:
-        return {'key':item_key,'title':meta.get('title'),'ok':False,'status':'error','message':f'{type(exc).__name__}: {exc}','path':str(path)}
+        return {'key': item_key, 'title': meta.get('title'), 'ok': False, 'status': 'error', 'message': f'{type(exc).__name__}: {exc}', 'path': str(path)}
+
 
 @app.get('/pdf-recovery/missing')
 def pdf_recovery_missing():
@@ -2592,9 +2601,9 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
     state.update({'last_run':datetime.now().isoformat(timespec='seconds'),'source_requests':source_calls,'new_candidates':len(all_new),'ran_tasks':ran,'skipped_tasks':skipped}); _json_write(WATCH_STATE_FILE,state)
     return {'candidates':[x for x in result if x.get('status')=='candidate'],'new_candidates':len(all_new),'source_requests':source_calls,'ran_tasks':ran,'skipped_tasks':skipped,'execution':execution,'state':state}
 
-def _find_inbox_key(agent):
-    """Inbox is a semantic Zotero role, never a hard-coded display name."""
-    return _zotero_role_map(agent).get('inbox')
+def _find_inbox_key(agent=None):
+    """Resolve the active Inbox folder key from the local SQLite library."""
+    return _lib().get_inbox_key(read_settings())
 
 def _creator_from_name(name):
     parts=(name or '').strip().split()
@@ -2674,7 +2683,7 @@ def _download_candidate_pdf(cand):
     return path
 
 def _attach_local_pdf_best_effort(agent,parent_key,path):
-    return pdf_attach_local(agent,parent_key,path,BASE_DIR/'agent.log')
+    return pdf_attach_local(_lib(),parent_key,path,BASE_DIR/'agent.log',source='watch')
 
 def _pdf_text_token_estimate(path):
     return pdf_token_estimate(path)
@@ -2703,46 +2712,82 @@ def _auto_analyze_after_accept(item_key):
 
 @app.post('/watch/candidate/<cid>/accept')
 def watch_accept_api(cid):
-    rows=_json_read(WATCH_CANDIDATES_FILE,[]); cand=next((x for x in rows if x.get('id')==cid),None)
-    if not cand:return jsonify(ok=False,message='Candidate not found'),404
-    data=request.get_json(silent=True) or {}; confirmed=bool(data.get('confirm_long',False))
+    rows = _json_read(WATCH_CANDIDATES_FILE, [])
+    cand = next((x for x in rows if x.get('id') == cid), None)
+    if not cand:
+        return jsonify(ok=False, message='Candidate not found'), 404
+    data = request.get_json(silent=True) or {}
+    confirmed = bool(data.get('confirm_long', False))
     try:
-        # Download first so the warning is based on the actual locally extracted text, not page/file-size guesses.
-        auto_cfg=read_settings().get('automation') or {}
-        pdf=_download_candidate_pdf(cand) if auto_cfg.get('auto_download_pdf',True) else None
-        token_est=_pdf_text_token_estimate(pdf) if pdf else 0
-        threshold=_long_paper_threshold()
-        cand['pdf_token_estimate']=token_est
-        cand['long_paper_threshold']=threshold
-        _json_write(WATCH_CANDIDATES_FILE,rows)
-        if pdf and token_est>=threshold and not confirmed:
-            return jsonify(ok=False,warning='long_paper',requires_confirmation=True,
+        auto_cfg = read_settings().get('automation') or {}
+        pdf = _download_candidate_pdf(cand) if auto_cfg.get('auto_download_pdf', True) else None
+        token_est = _pdf_text_token_estimate(pdf) if pdf else 0
+        threshold = _long_paper_threshold()
+        cand['pdf_token_estimate'] = token_est
+        cand['long_paper_threshold'] = threshold
+        _json_write(WATCH_CANDIDATES_FILE, rows)
+        if pdf and token_est >= threshold and not confirmed:
+            return jsonify(
+                ok=False,
+                warning='long_paper',
+                requires_confirmation=True,
                 message=f'Long paper warning: estimated {token_est/1000:.0f}K text tokens. This is in roughly the longest 20% of papers and automatic full Summary may use substantially more tokens.',
-                estimated_tokens=token_est,threshold_tokens=threshold),409
+                estimated_tokens=token_est,
+                threshold_tokens=threshold,
+            ), 409
 
-        agent=load_agent(); inbox=_find_inbox_key(agent)
-        if not inbox:return jsonify(ok=False,message='00_Inbox not found'),400
-        t=agent.zot.item_template('journalArticle'); t['title']=cand.get('title','Untitled'); t['date']=cand.get('year',''); t['DOI']=cand.get('doi',''); t['url']=cand.get('url',''); t['abstractNote']=cand.get('abstract',''); t['collections']=[inbox]
-        creators=[_creator_from_name(n) for n in cand.get('authors',[])]; t['creators']=[x for x in creators if x]
-        tags=[{'tag':'watch-agent'},{'tag':'watch-'+cand.get('category','candidate')}]
-        for rp in (cand.get('recommended_collections') or [])[:3]: tags.append({'tag':'agent-rec:'+str(rp)[:80]})
-        t['tags']=tags
-        result=agent.zot.create_items([t])
-        parent_key=''
-        if isinstance(result,dict):
-            succ=result.get('successful') or {}; first=next(iter(succ.values()),{}) if isinstance(succ,dict) else {}; parent_key=first.get('key','') if isinstance(first,dict) else ''
-        attached, attach_detail=_attach_local_pdf_best_effort(agent,parent_key,pdf) if parent_key and pdf else (False, 'no PDF or parent key')
-        cand['status']='accepted'; cand['accepted_at']=datetime.now().isoformat(timespec='seconds');
-        # Search priority is query-dependent and must not become permanent paper metadata.
-        for _k in ('score','local_score','library_affinity','journal_bonus','reason'): cand.pop(_k,None)
-        cand['local_pdf']=str(pdf) if pdf else ''; cand['pdf_attached']=attached
-        _json_write(WATCH_CANDIDATES_FILE,rows)
-        _patch_cached_new_watch_item(parent_key,cand,inbox,bool(pdf and attached))
-        _schedule_cache_reconcile()
-        if pdf and attached and parent_key and auto_cfg.get('auto_summary_after_accept',True): _auto_analyze_after_accept(parent_key)
-        suffix=(' · PDF downloaded'+(' and attached · Summary queued' if attached else ' to downloads/') if pdf else ' · no public PDF found; periodic scan will analyze after a PDF is available')
-        return jsonify(ok=True,message='Accepted to 00_Inbox'+suffix,result=result,pdf=str(pdf) if pdf else None,attached=attached,summary_queued=bool(pdf and attached and parent_key),estimated_tokens=token_est,attachment_detail=attach_detail)
-    except Exception as exc:return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
+        lib = _lib()
+        inbox = lib.get_inbox_key(read_settings())
+        tags = ['watch-agent', 'watch-' + str(cand.get('category', 'candidate'))]
+        for rp in (cand.get('recommended_collections') or [])[:3]:
+            tags.append('agent-rec:' + str(rp)[:80])
+        meta = {
+            'title': cand.get('title', 'Untitled'),
+            'year': cand.get('year', ''),
+            'published': cand.get('year', ''),
+            'journal': cand.get('journal', ''),
+            'doi': cand.get('doi', ''),
+            'url': cand.get('url', ''),
+            'abstract': cand.get('abstract', ''),
+            'authors': cand.get('authors', []),
+        }
+        item, is_dup = lib.add_item(
+            meta,
+            collection_keys=[inbox] if inbox else [],
+            tags=tags,
+            source_origin='watch',
+            deduplicate=True,
+            settings=read_settings(),
+        )
+        parent_key = item['key']
+        attached, attach_detail = _attach_local_pdf_best_effort(lib, parent_key, pdf) if parent_key and pdf else (False, 'no PDF or parent key')
+        cand['status'] = 'accepted'
+        cand['accepted_at'] = datetime.now().isoformat(timespec='seconds')
+        for _k in ('score', 'local_score', 'library_affinity', 'journal_bonus', 'reason'):
+            cand.pop(_k, None)
+        cand['local_pdf'] = str(pdf) if pdf else ''
+        cand['pdf_attached'] = attached
+        _json_write(WATCH_CANDIDATES_FILE, rows)
+        _refresh_dashboard_snapshot()
+        if pdf and attached and parent_key and auto_cfg.get('auto_summary_after_accept', True):
+            _auto_analyze_after_accept(parent_key)
+        suffix = (' · PDF downloaded' + (' and attached · Summary queued' if attached else ' to downloads/') if pdf else ' · no public PDF found; you can upload a PDF or run recovery later')
+        if is_dup:
+            suffix = ' (merged with existing paper)' + suffix
+        return jsonify(
+            ok=True,
+            message='Accepted to Inbox' + suffix,
+            item_key=parent_key,
+            duplicate=is_dup,
+            pdf=str(pdf) if pdf else None,
+            attached=attached,
+            summary_queued=bool(pdf and attached and parent_key),
+            estimated_tokens=token_est,
+            attachment_detail=attach_detail,
+        )
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
 
 @app.post('/watch/batch')
 def watch_batch_api():
@@ -2770,14 +2815,9 @@ def shutdown_server():
     return jsonify(ok=True, message="Literature Agent server shutting down")
 
 def _summary_text_for_item(agent, item_key):
-    for child in agent.get_children(item_key):
-        d = child.get("data", {})
-        if d.get("itemType") != "note":
-            continue
-        note = d.get("note", "")
-        if agent.AI_NOTE_MARKER.lower() in note.lower():
-            return strip_html(note)
-    return ""
+    raw = _lib().get_research_card_raw(item_key)
+    return strip_html(raw) if raw else ""
+
 
 @app.get("/related/<item_key>")
 def related_papers(item_key):
@@ -2933,7 +2973,7 @@ def dashboard():
 def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
-        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_llm.py'
+        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_llm.py'
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
