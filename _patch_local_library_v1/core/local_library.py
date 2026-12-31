@@ -1,0 +1,1566 @@
+"""Local-first SQLite literature library backend."""
+
+import hashlib
+import html
+import json
+import re
+import shutil
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .local_store import conn
+
+ROLE_ORDER = ("inbox", "research", "methods", "review", "projects")
+ROLE_PREFIX = {
+    "inbox": "00",
+    "research": "01",
+    "methods": "02",
+    "review": "03",
+    "projects": "04",
+}
+DEFAULT_COLLECTIONS = [
+    ("00_Inbox", "inbox", 0),
+    ("01_Research", "research", 1),
+    ("02_Methods", "methods", 2),
+    ("03_Review", "review", 3),
+    ("04_Projects", "projects", 4),
+]
+UNFILED_KEY = "__unfiled__"
+AI_TAG = "ai-summarized"
+_USER_AGENT = "Literature-Agent/2.0 (local-first research tool)"
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _new_key(prefix=""):
+    return f"{prefix}{uuid.uuid4().hex[:8].upper()}"
+
+
+def normalize_doi(value):
+    s = str(value or "").strip()
+    s = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", s, flags=re.I)
+    s = re.sub(r"^doi:\s*", "", s, flags=re.I)
+    return s.strip().rstrip(".,;)").lower()
+
+
+def normalize_arxiv(value):
+    s = str(value or "").strip()
+    m = re.search(
+        r"(?:arxiv(?:\.org/(?:abs|pdf)/|:\s*))?([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)",
+        s,
+        re.I,
+    )
+    if not m:
+        return ""
+    return re.sub(r"v\d+$", "", m.group(1).lower())
+
+
+def normalize_pmid(value):
+    s = str(value or "").strip()
+    m = re.search(r"(?:pmid\s*[:=]?\s*)?(\d{4,10})", s, re.I)
+    return m.group(1) if m else ""
+
+
+def normalize_title(value):
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", str(value or "").lower()).strip()
+
+
+def extract_year(value):
+    m = re.search(r"\b(1[89]\d{2}|20\d{2}|21\d{2})\b", str(value or ""))
+    return m.group(1) if m else ""
+
+
+def safe_pdf_filename(name):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "paper")).strip().rstrip(".")
+    if cleaned.lower().endswith(".pdf"):
+        cleaned = cleaned[:-4]
+    cleaned = (cleaned[:140] or "paper").strip().rstrip(".")
+    return cleaned + ".pdf"
+
+
+def parse_identifier(raw):
+    """Classify a raw identifier string as DOI, arXiv ID, or PMID."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    if re.search(r"10\.\d{4,9}/", text):
+        return {"doi": normalize_doi(text)}
+    if re.search(r"arxiv", text, re.I) or re.fullmatch(
+        r"[0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?", text, re.I
+    ):
+        aid = normalize_arxiv(text)
+        if aid:
+            return {"arxiv_id": aid}
+    if re.fullmatch(r"(?:pmid\s*[:=]?\s*)?\d{4,10}", text, re.I):
+        pid = normalize_pmid(text)
+        if pid:
+            return {"pmid": pid}
+    return {}
+
+
+def normalize_authors(authors):
+    """Normalize author lists from strings, creator dicts, or internal dicts."""
+    out = []
+    if isinstance(authors, str):
+        parts = [p.strip() for p in re.split(r"[;\n]+", authors) if p.strip()]
+        if len(parts) == 1 and "," in parts[0] and len(parts[0].split(",")) > 2:
+            parts = [p.strip() for p in parts[0].split(",") if p.strip()]
+        authors = parts
+    for a in authors or []:
+        if isinstance(a, dict):
+            first = str(a.get("first") or a.get("firstName") or "").strip()
+            last = str(a.get("last") or a.get("lastName") or "").strip()
+            name = str(a.get("name") or "").strip()
+            ctype = str(a.get("creator_type") or a.get("creatorType") or "author").strip() or "author"
+            if not name:
+                name = " ".join(x for x in (first, last) if x).strip()
+            elif not (first or last):
+                toks = name.split()
+                if len(toks) >= 2:
+                    first, last = " ".join(toks[:-1]), toks[-1]
+                else:
+                    last = name
+            if name:
+                out.append({"name": name, "first": first, "last": last, "creator_type": ctype})
+        else:
+            name = str(a or "").strip()
+            if not name:
+                continue
+            toks = name.split()
+            if len(toks) >= 2:
+                first, last = " ".join(toks[:-1]), toks[-1]
+            else:
+                first, last = "", name
+            out.append({"name": name, "first": first, "last": last, "creator_type": "author"})
+    return out
+
+
+def authors_to_creators(authors):
+    out = []
+    for a in normalize_authors(authors):
+        out.append({
+            "creatorType": a.get("creator_type", "author"),
+            "firstName": a.get("first", ""),
+            "lastName": a.get("last", ""),
+            "name": a.get("name", ""),
+        })
+    return out
+
+
+def compute_paper_id(meta):
+    """Compute a deterministic scholarly identity key for deduplication."""
+    doi = normalize_doi(meta.get("doi") or meta.get("DOI"))
+    if doi:
+        return "doi:" + doi
+    arxiv = normalize_arxiv(meta.get("arxiv_id") or "")
+    if not arxiv:
+        blob = " ".join(str(meta.get(k) or "") for k in ("url", "extra"))
+        m = re.search(
+            r"arxiv(?:\.org/(?:abs|pdf)/|:\s*)([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)",
+            blob,
+            re.I,
+        )
+        if m:
+            arxiv = re.sub(r"v\d+$", "", m.group(1).lower())
+    if arxiv:
+        return "arxiv:" + arxiv
+    pmid = normalize_pmid(meta.get("pmid") or "")
+    if pmid:
+        return "pmid:" + pmid
+    title = normalize_title(meta.get("title") or "")
+    year = extract_year(meta.get("year") or meta.get("published") or meta.get("date") or "")
+    return "fp:" + hashlib.sha256(f"{title}|{year}".encode("utf-8")).hexdigest()[:24]
+
+
+def _normalize_tags(tags):
+    out = []
+    seen = set()
+    for t in tags or []:
+        val = str(t.get("tag") if isinstance(t, dict) else t or "").strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            out.append(val)
+    return out
+
+
+def _strip_markup(text):
+    s = re.sub(r"<[^>]+>", " ", str(text or ""))
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def _http_get_bytes(url, timeout=20, accept="application/json"):
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Accept": accept})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _http_get_json(url, timeout=20):
+    return json.loads(_http_get_bytes(url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
+
+
+def _openalex_abstract(inv):
+    if not isinstance(inv, dict):
+        return ""
+    pairs = []
+    for word, positions in inv.items():
+        for pos in positions or []:
+            pairs.append((int(pos), word))
+    pairs.sort()
+    return " ".join(w for _, w in pairs).strip()
+
+
+def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
+    """Fetch paper metadata from Crossref / OpenAlex / Europe PMC / arXiv without an LLM."""
+    doi = normalize_doi(doi)
+    arxiv_id = normalize_arxiv(arxiv_id)
+    pmid = normalize_pmid(pmid)
+
+    if doi:
+        qdoi = urllib.parse.quote(doi, safe="")
+        # Crossref
+        try:
+            data = _http_get_json(f"https://api.crossref.org/works/{qdoi}")
+            msg = data.get("message") or {}
+            title = " ".join(msg.get("title") or []).strip()
+            if title:
+                authors = []
+                for a in msg.get("author") or []:
+                    first = str(a.get("given") or "").strip()
+                    last = str(a.get("family") or "").strip()
+                    name = str(a.get("name") or "").strip() or " ".join(x for x in (first, last) if x)
+                    if name:
+                        authors.append({"name": name, "first": first, "last": last, "creator_type": "author"})
+                published = ""
+                for dk in ("published-print", "published-online", "issued", "created"):
+                    parts = ((msg.get(dk) or {}).get("date-parts") or [[]])[0]
+                    if parts:
+                        published = "-".join(str(x).zfill(2) if i > 0 else str(x) for i, x in enumerate(parts[:3]))
+                        break
+                journal = " ".join(msg.get("container-title") or []).strip()
+                abstract = _strip_markup(msg.get("abstract") or "")
+                result = {
+                    "title": title,
+                    "authors": authors,
+                    "year": extract_year(published),
+                    "published": published,
+                    "journal": journal,
+                    "doi": doi,
+                    "pmid": "",
+                    "arxiv_id": arxiv_id,
+                    "url": str(msg.get("URL") or f"https://doi.org/{doi}"),
+                    "abstract": abstract,
+                    "source": "Crossref",
+                }
+                if not abstract:
+                    # Try OpenAlex or Europe PMC to fill missing abstract.
+                    oa = _fetch_openalex_by_doi(doi)
+                    if oa and oa.get("abstract"):
+                        result["abstract"] = oa["abstract"]
+                    else:
+                        epmc = _fetch_europe_pmc(f"DOI:{doi}")
+                        if epmc and epmc.get("abstract"):
+                            result["abstract"] = epmc["abstract"]
+                            result["pmid"] = epmc.get("pmid", "")
+                return result
+        except Exception:
+            pass
+        # OpenAlex fallback
+        oa = _fetch_openalex_by_doi(doi)
+        if oa:
+            return oa
+        # Europe PMC fallback
+        epmc = _fetch_europe_pmc(f"DOI:{doi}")
+        if epmc:
+            return epmc
+
+    if arxiv_id:
+        try:
+            url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode({"id_list": arxiv_id})
+            raw = _http_get_bytes(url, timeout=20, accept="application/atom+xml").decode("utf-8", "replace")
+            root = ET.fromstring(raw)
+            ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+            entry = root.find("atom:entry", ns)
+            if entry is not None:
+                title = re.sub(r"\s+", " ", (entry.findtext("atom:title", "", ns) or "")).strip()
+                if title and title.lower() != "error":
+                    abstract = re.sub(r"\s+", " ", (entry.findtext("atom:summary", "", ns) or "")).strip()
+                    published = (entry.findtext("atom:published", "", ns) or "")[:10]
+                    authors = []
+                    for a in entry.findall("atom:author", ns):
+                        nm = (a.findtext("atom:name", "", ns) or "").strip()
+                        if nm:
+                            authors.append(nm)
+                    doi_el = entry.findtext("arxiv:doi", "", ns) or ""
+                    return {
+                        "title": title,
+                        "authors": normalize_authors(authors),
+                        "year": extract_year(published),
+                        "published": published,
+                        "journal": "arXiv",
+                        "doi": normalize_doi(doi_el),
+                        "pmid": "",
+                        "arxiv_id": arxiv_id,
+                        "url": f"https://arxiv.org/abs/{arxiv_id}",
+                        "abstract": abstract,
+                        "source": "arXiv",
+                    }
+        except Exception:
+            pass
+
+    if pmid:
+        epmc = _fetch_europe_pmc(f"EXT_ID:{pmid}")
+        if epmc:
+            if not epmc.get("pmid"):
+                epmc["pmid"] = pmid
+            return epmc
+        # NCBI ESummary fallback
+        try:
+            url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?" + urllib.parse.urlencode(
+                {"db": "pubmed", "id": pmid, "retmode": "json"}
+            )
+            data = _http_get_json(url)
+            rec = (data.get("result") or {}).get(pmid) or {}
+            title = _strip_markup(rec.get("title") or "").rstrip(".")
+            if title:
+                authors = [a.get("name", "") for a in (rec.get("authors") or []) if a.get("name")]
+                published = str(rec.get("pubdate") or rec.get("sortpubdate") or "").strip()
+                doi_val = ""
+                for aid in rec.get("articleids") or []:
+                    if aid.get("idtype") == "doi":
+                        doi_val = normalize_doi(aid.get("value"))
+                        break
+                return {
+                    "title": title,
+                    "authors": normalize_authors(authors),
+                    "year": extract_year(published),
+                    "published": published,
+                    "journal": str(rec.get("fulljournalname") or rec.get("source") or "").strip(),
+                    "doi": doi_val,
+                    "pmid": pmid,
+                    "arxiv_id": "",
+                    "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                    "abstract": "",
+                    "source": "PubMed",
+                }
+        except Exception:
+            pass
+
+    return None
+
+
+def _fetch_openalex_by_doi(doi):
+    try:
+        qdoi = urllib.parse.quote(doi, safe="")
+        w = _http_get_json(f"https://api.openalex.org/works/https://doi.org/{qdoi}")
+        title = str(w.get("title") or "").strip()
+        if not title:
+            return None
+        authors = []
+        for auth in w.get("authorships") or []:
+            nm = ((auth.get("author") or {}).get("display_name") or "").strip()
+            if nm:
+                authors.append(nm)
+        pub_date = str(w.get("publication_date") or w.get("publication_year") or "").strip()
+        journal = str((((w.get("primary_location") or {}).get("source") or {}).get("display_name") or "")).strip()
+        return {
+            "title": title,
+            "authors": normalize_authors(authors),
+            "year": extract_year(pub_date),
+            "published": pub_date,
+            "journal": journal,
+            "doi": normalize_doi(w.get("doi") or doi),
+            "pmid": normalize_pmid(((w.get("ids") or {}).get("pmid") or "")),
+            "arxiv_id": "",
+            "url": f"https://doi.org/{doi}",
+            "abstract": _openalex_abstract(w.get("abstract_inverted_index")),
+            "source": "OpenAlex",
+        }
+    except Exception:
+        return None
+
+
+def _fetch_europe_pmc(query):
+    try:
+        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + urllib.parse.urlencode(
+            {"query": query, "format": "json", "pageSize": 3, "resultType": "core"}
+        )
+        data = _http_get_json(url)
+        results = (data.get("resultList") or {}).get("result") or []
+        if not results:
+            return None
+        r = results[0]
+        title = _strip_markup(r.get("title") or "").rstrip(".")
+        if not title:
+            return None
+        author_str = str(r.get("authorString") or "").strip()
+        authors = [x.strip() for x in author_str.split(",") if x.strip()] if author_str else []
+        published = str(r.get("firstPublicationDate") or r.get("pubYear") or "").strip()
+        doi = normalize_doi(r.get("doi") or "")
+        pmid = normalize_pmid(r.get("pmid") or "")
+        return {
+            "title": title,
+            "authors": normalize_authors(authors),
+            "year": extract_year(published),
+            "published": published,
+            "journal": str(r.get("journalTitle") or "").strip(),
+            "doi": doi,
+            "pmid": pmid,
+            "arxiv_id": "",
+            "url": f"https://doi.org/{doi}" if doi else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""),
+            "abstract": _strip_markup(r.get("abstractText") or ""),
+            "source": "Europe PMC",
+        }
+    except Exception:
+        return None
+
+
+def extract_pdf_metadata(pdf_path, fallback_filename=None, online_lookup=True):
+    """Extract DOI/arXiv/title from the first two PDF pages and optionally enrich online."""
+    path = Path(pdf_path)
+    meta = {
+        "title": "",
+        "authors": [],
+        "year": "",
+        "published": "",
+        "journal": "",
+        "doi": "",
+        "pmid": "",
+        "arxiv_id": "",
+        "url": "",
+        "abstract": "",
+        "page_count": 0,
+    }
+    first_pages_text = ""
+    pdf_info = {}
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(str(path))
+        meta["page_count"] = len(doc)
+        pdf_info = doc.metadata or {}
+        chunks = []
+        for idx in range(min(2, len(doc))):
+            chunks.append(doc[idx].get_text("text") or "")
+        first_pages_text = "\n".join(chunks)
+        doc.close()
+    except Exception:
+        pass
+
+    # Extract identifiers from PDF metadata and first two pages.
+    blob = " ".join(
+        [
+            str(pdf_info.get("subject") or ""),
+            str(pdf_info.get("keywords") or ""),
+            first_pages_text[:12000],
+        ]
+    )
+    doi_match = re.search(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", blob)
+    if doi_match:
+        meta["doi"] = normalize_doi(doi_match.group(1))
+    arxiv_match = re.search(
+        r"arxiv(?:\.org/(?:abs|pdf)/|:\s*)([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)",
+        blob,
+        re.I,
+    )
+    if arxiv_match:
+        meta["arxiv_id"] = normalize_arxiv(arxiv_match.group(1))
+
+    # Candidate title from PDF metadata or top lines.
+    raw_title = str(pdf_info.get("title") or "").strip()
+    if raw_title and len(raw_title) >= 8 and not raw_title.lower().endswith(".pdf") and "untitled" not in raw_title.lower():
+        meta["title"] = raw_title
+    elif first_pages_text:
+        for line in first_pages_text.splitlines():
+            clean = re.sub(r"\s+", " ", line).strip()
+            if 15 <= len(clean) <= 220 and not re.match(r"^(?:doi|http|arxiv|page\s+\d+|volume|journal|copyright|issn)", clean, re.I):
+                meta["title"] = clean
+                break
+
+    if not meta["title"]:
+        stem = Path(fallback_filename or path.name).stem
+        meta["title"] = re.sub(r"[_]+", " ", stem).strip() or "Untitled"
+
+    if pdf_info.get("author") and not meta["authors"]:
+        meta["authors"] = normalize_authors(str(pdf_info.get("author")))
+
+    if online_lookup:
+        found = None
+        if meta["doi"] or meta["arxiv_id"]:
+            found = fetch_metadata_by_identifier(doi=meta["doi"], arxiv_id=meta["arxiv_id"])
+        if not found and meta["title"] and len(meta["title"]) >= 12:
+            try:
+                from .metadata_enrichment import enrich_metadata
+
+                enriched = enrich_metadata(meta["title"], meta["doi"])
+                if enriched and enriched.get("doi"):
+                    found = fetch_metadata_by_identifier(doi=enriched["doi"])
+                    if found and not found.get("abstract") and enriched.get("abstract"):
+                        found["abstract"] = enriched["abstract"]
+                elif enriched:
+                    found = {
+                        "doi": normalize_doi(enriched.get("doi") or ""),
+                        "pmid": normalize_pmid(enriched.get("pmid") or ""),
+                        "abstract": enriched.get("abstract") or "",
+                    }
+            except Exception:
+                pass
+        if found:
+            for k in ("title", "authors", "year", "published", "journal", "doi", "pmid", "arxiv_id", "url", "abstract"):
+                val = found.get(k)
+                if k == "authors" and val:
+                    meta["authors"] = normalize_authors(val)
+                elif val and (not meta.get(k) or k in ("title", "journal", "published", "year", "abstract")):
+                    meta[k] = val
+    return meta
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class LocalLibrary:
+    """Thread-safe local-first literature library backed by SQLite."""
+
+    def __init__(self, base_dir=None, db_path=None, settings_reader=None):
+        self.base_dir = Path(base_dir) if base_dir else Path(__file__).resolve().parent.parent
+        self.db_path = Path(db_path) if db_path else None
+        self._settings_reader = settings_reader
+        self.ensure_default_collections()
+
+    def _conn(self):
+        return conn(self.db_path)
+
+    def _read_settings(self, settings=None):
+        if settings is not None:
+            return settings
+        if callable(self._settings_reader):
+            try:
+                return self._settings_reader() or {}
+            except Exception:
+                return {}
+        try:
+            path = self.base_dir / "agent_settings.json"
+            if path.exists():
+                return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    # ------------------------------------------------------------------
+    # Collections & Roles
+    # ------------------------------------------------------------------
+
+    def ensure_default_collections(self):
+        now = _now_iso()
+        with self._conn() as c:
+            count = c.execute("SELECT COUNT(*) AS n FROM collections").fetchone()["n"]
+            if count == 0:
+                for name, role, order in DEFAULT_COLLECTIONS:
+                    c.execute(
+                        "INSERT INTO collections(collection_key, name, parent_key, role, sort_order, created_at) VALUES(?,?,?,?,?,?)",
+                        (_new_key("C_"), name, None, role, order, now),
+                    )
+
+    def list_collections(self):
+        self.ensure_default_collections()
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT collection_key, name, parent_key, role, sort_order, created_at FROM collections ORDER BY sort_order ASC, lower(name) ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_role_sets(self, settings=None):
+        """Resolve role -> list of top-level collection keys.
+
+        Stale legacy Zotero keys saved in agent_settings.json are ignored and
+        automatically fall back to local collections.role (then numeric prefix).
+        """
+        colls = self.list_collections()
+        tops = [r for r in colls if not r.get("parent_key")]
+        top_keys = {r["collection_key"] for r in tops}
+        by_role = {role: [] for role in ROLE_ORDER}
+        for r in tops:
+            rv = str(r.get("role") or "").strip().lower()
+            if rv in by_role:
+                by_role[rv].append(r["collection_key"])
+
+        cfg_root = self._read_settings(settings)
+        cfg = cfg_root.get("library_roles") or cfg_root.get("zotero_integration") or {}
+        saved_sets = cfg.get("role_sets") or {}
+        legacy = cfg.get("roles") or {}
+        out = {}
+        for role in ROLE_ORDER:
+            if role == "inbox":
+                raw_vals = [str(cfg.get("inbox_key") or legacy.get("inbox") or "").strip()]
+            else:
+                vals = saved_sets.get(role)
+                raw_vals = vals if isinstance(vals, list) else [str(legacy.get(role) or "").strip()]
+            valid = list(dict.fromkeys(str(k).strip() for k in (raw_vals or []) if str(k).strip() in top_keys))
+            if not valid:
+                valid = list(by_role.get(role) or [])
+            if not valid:
+                prefix = ROLE_PREFIX[role]
+                matches = [r["collection_key"] for r in tops if str(r.get("name") or "").startswith(prefix)]
+                if len(matches) == 1:
+                    valid = matches
+            out[role] = valid
+        return out
+
+    def get_role_map(self, settings=None):
+        sets = self.get_role_sets(settings)
+        cfg_root = self._read_settings(settings)
+        cfg = cfg_root.get("library_roles") or cfg_root.get("zotero_integration") or {}
+        defaults = cfg.get("role_defaults") or {}
+        legacy = cfg.get("roles") or {}
+        out = {}
+        for role in ROLE_ORDER:
+            if role == "inbox":
+                if sets[role]:
+                    out[role] = sets[role][0]
+            else:
+                k = str(defaults.get(role) or legacy.get(role) or "").strip()
+                if k in sets[role]:
+                    out[role] = k
+                elif sets[role]:
+                    out[role] = sets[role][0]
+        return out
+
+    def get_inbox_key(self, settings=None):
+        rmap = self.get_role_map(settings)
+        if rmap.get("inbox"):
+            return rmap["inbox"]
+        colls = self.list_collections()
+        for r in colls:
+            if str(r.get("role") or "").lower() == "inbox":
+                return r["collection_key"]
+        for r in colls:
+            if str(r.get("name") or "").startswith("00"):
+                return r["collection_key"]
+        if colls:
+            return colls[0]["collection_key"]
+        created = self.create_collection("00_Inbox", parent_key=None, role="inbox")
+        return created["collection_key"]
+
+    def get_integration_snapshot(self, settings=None):
+        colls = self.list_collections()
+        tops = [r for r in colls if not r.get("parent_key")]
+        sets = self.get_role_sets(settings)
+        defaults = self.get_role_map(settings)
+        rows = sorted(
+            [{"key": r["collection_key"], "name": r["name"], "role": r.get("role", "")} for r in tops],
+            key=lambda x: x["name"].lower(),
+        )
+        names = {x["key"]: x["name"] for x in rows}
+        cfg_root = self._read_settings(settings)
+        cfg = cfg_root.get("library_roles") or cfg_root.get("zotero_integration") or {}
+        return {
+            "roles": defaults,
+            "role_sets": sets,
+            "role_defaults": defaults,
+            "role_names": {r: names.get(k, "") for r, k in defaults.items()},
+            "collections": rows,
+            "sync_status_tags": bool(cfg.get("sync_status_tags", True)),
+        }
+
+    def collection_catalog(self, settings=None):
+        colls = self.list_collections()
+        by_key = {r["collection_key"]: r for r in colls}
+        rows = []
+        for r in colls:
+            parts = [r["name"]]
+            parent = r.get("parent_key")
+            seen = {r["collection_key"]}
+            root_key = r["collection_key"]
+            while parent and parent in by_key and parent not in seen:
+                seen.add(parent)
+                root_key = parent
+                pr = by_key[parent]
+                parts.insert(0, pr["name"])
+                parent = pr.get("parent_key")
+            rows.append({
+                "key": r["collection_key"],
+                "name": r["name"],
+                "path": " -> ".join(parts),
+                "parts": parts,
+                "root": parts[0] if parts else "",
+                "root_key": root_key,
+                "parent": r.get("parent_key") or None,
+                "role": r.get("role") or "",
+                "sort_order": int(r.get("sort_order") or 0),
+            })
+        rows.sort(key=lambda x: [p.lower() for p in x["parts"]])
+        return rows
+
+    def create_collection(self, name, parent_key=None, role=""):
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("Folder name is required")
+        parent = str(parent_key or "").strip() or None
+        role = str(role or "").strip().lower()
+        if role and role not in ROLE_ORDER:
+            role = ""
+        with self._conn() as c:
+            if parent:
+                exists = c.execute(
+                    "SELECT 1 FROM collections WHERE collection_key=?", (parent,)
+                ).fetchone()
+                if not exists:
+                    raise ValueError(f"Parent folder not found: {parent}")
+            dup = c.execute(
+                "SELECT collection_key FROM collections WHERE COALESCE(parent_key,'')=? AND lower(name)=lower(?)",
+                (parent or "", clean),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"Folder already exists: {clean}")
+            max_order = c.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m FROM collections WHERE COALESCE(parent_key,'')=?",
+                (parent or "",),
+            ).fetchone()["m"]
+            key = _new_key("C_")
+            now = _now_iso()
+            c.execute(
+                "INSERT INTO collections(collection_key, name, parent_key, role, sort_order, created_at) VALUES(?,?,?,?,?,?)",
+                (key, clean, parent, role, int(max_order) + 1, now),
+            )
+        return {
+            "collection_key": key,
+            "key": key,
+            "name": clean,
+            "parent_key": parent,
+            "role": role,
+            "sort_order": int(max_order) + 1,
+            "created_at": now,
+        }
+
+    def create_collection_path(self, raw_path, settings=None):
+        parts = [p.strip() for p in str(raw_path or "").replace("→", "->").split("->") if p.strip()]
+        if not parts:
+            raise ValueError("Folder path is required")
+        catalog = self.collection_catalog(settings)
+        top_by_name = {x["name"].lower(): x for x in catalog if not x.get("parent")}
+        root_entry = top_by_name.get(parts[0].lower())
+        if not root_entry:
+            m = re.match(r"^(\d{2})(?:[_\- &]|$)", parts[0])
+            if m:
+                role = next((r for r, p in ROLE_PREFIX.items() if p == m.group(1)), None)
+                role_key = self.get_role_map(settings).get(role) if role else None
+                root_entry = next((x for x in catalog if x["key"] == role_key), None)
+        if not root_entry:
+            root_created = self.create_collection(parts[0], parent_key=None)
+            parent = root_created["collection_key"]
+            current_path = parts[0]
+        else:
+            parent = root_entry["key"]
+            current_path = root_entry["name"]
+
+        for seg in parts[1:]:
+            catalog = self.collection_catalog(settings)
+            nxt_path = f"{current_path} -> {seg}"
+            existing = next(
+                (x for x in catalog if x.get("parent") == parent and x["name"].lower() == seg.lower()),
+                None,
+            )
+            if existing:
+                parent = existing["key"]
+                current_path = existing["path"]
+            else:
+                created = self.create_collection(seg, parent_key=parent)
+                parent = created["collection_key"]
+                current_path = nxt_path
+        return {"key": parent, "path": current_path}
+
+    def rename_collection(self, collection_key, new_name):
+        key = str(collection_key or "").strip()
+        clean = str(new_name or "").strip()
+        if not key or not clean:
+            raise ValueError("Folder key and new name are required")
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT collection_key, parent_key FROM collections WHERE collection_key=?", (key,)
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Folder not found: {key}")
+            dup = c.execute(
+                "SELECT 1 FROM collections WHERE COALESCE(parent_key,'')=? AND lower(name)=lower(?) AND collection_key<>?",
+                (row["parent_key"] or "", clean, key),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"A sibling folder named '{clean}' already exists")
+            c.execute("UPDATE collections SET name=? WHERE collection_key=?", (clean, key))
+        return {"key": key, "name": clean}
+
+    def delete_collection(self, collection_key, settings=None):
+        """Delete a folder and its subfolders safely without deleting any papers.
+
+        Any paper that would be left with zero collection memberships is
+        automatically moved into the active Inbox folder so it stays visible.
+        """
+        key = str(collection_key or "").strip()
+        if not key:
+            raise ValueError("Folder key is required")
+        inbox_key = self.get_inbox_key(settings)
+        if key == inbox_key:
+            raise ValueError("Cannot delete the active Inbox folder")
+
+        colls = self.list_collections()
+        by_key = {r["collection_key"]: r for r in colls}
+        if key not in by_key:
+            raise KeyError(f"Folder not found: {key}")
+
+        children_map = {}
+        for r in colls:
+            p = r.get("parent_key")
+            if p:
+                children_map.setdefault(p, []).append(r["collection_key"])
+
+        to_delete = []
+        stack = [key]
+        while stack:
+            cur = stack.pop()
+            if cur in to_delete:
+                continue
+            to_delete.append(cur)
+            stack.extend(children_map.get(cur, []))
+
+        if inbox_key in to_delete:
+            raise ValueError("Cannot delete a folder containing the active Inbox")
+
+        placeholders = ",".join("?" for _ in to_delete)
+        moved_to_inbox = []
+        with self._conn() as c:
+            affected = [
+                r["item_key"]
+                for r in c.execute(
+                    f"SELECT DISTINCT item_key FROM item_collections WHERE collection_key IN ({placeholders})",
+                    to_delete,
+                ).fetchall()
+            ]
+            c.execute(f"DELETE FROM item_collections WHERE collection_key IN ({placeholders})", to_delete)
+            # Delete deepest children first to keep parent_key clean.
+            for dk in reversed(to_delete):
+                c.execute("DELETE FROM collections WHERE collection_key=?", (dk,))
+            for ik in affected:
+                rem = c.execute(
+                    "SELECT COUNT(*) AS n FROM item_collections WHERE item_key=?", (ik,)
+                ).fetchone()["n"]
+                if rem == 0:
+                    c.execute(
+                        "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                        (ik, inbox_key),
+                    )
+                    moved_to_inbox.append(ik)
+        return {
+            "deleted_keys": to_delete,
+            "affected_items": len(affected),
+            "moved_to_inbox": moved_to_inbox,
+            "inbox_key": inbox_key,
+        }
+
+    # ------------------------------------------------------------------
+    # Items, Deduplication, Tags, Locations
+    # ------------------------------------------------------------------
+
+    def find_duplicate(self, meta):
+        pid = compute_paper_id(meta)
+        doi = normalize_doi(meta.get("doi") or meta.get("DOI"))
+        arxiv_id = normalize_arxiv(meta.get("arxiv_id") or "")
+        pmid = normalize_pmid(meta.get("pmid") or "")
+        title = normalize_title(meta.get("title") or "")
+        year = extract_year(meta.get("year") or meta.get("published") or meta.get("date") or "")
+        with self._conn() as c:
+            row = c.execute("SELECT item_key FROM items WHERE paper_id=?", (pid,)).fetchone()
+            if row:
+                return row["item_key"]
+            if doi:
+                row = c.execute("SELECT item_key FROM items WHERE lower(doi)=? AND doi<>''", (doi,)).fetchone()
+                if row:
+                    return row["item_key"]
+            if arxiv_id:
+                row = c.execute(
+                    "SELECT item_key FROM items WHERE lower(arxiv_id)=? AND arxiv_id<>''", (arxiv_id,)
+                ).fetchone()
+                if row:
+                    return row["item_key"]
+            if pmid:
+                row = c.execute("SELECT item_key FROM items WHERE pmid=? AND pmid<>''", (pmid,)).fetchone()
+                if row:
+                    return row["item_key"]
+            if title and len(title) >= 8:
+                rows = c.execute("SELECT item_key, title, year FROM items").fetchall()
+                for r in rows:
+                    if normalize_title(r["title"]) == title and (not year or not r["year"] or r["year"] == year):
+                        return r["item_key"]
+        return None
+
+    def _hydrate_item(self, c, row):
+        if not row:
+            return None
+        d = dict(row)
+        ik = d["item_key"]
+        try:
+            authors = normalize_authors(json.loads(d.get("authors_json") or "[]"))
+        except Exception:
+            authors = []
+        cols = [
+            r["collection_key"]
+            for r in c.execute(
+                "SELECT collection_key FROM item_collections WHERE item_key=?", (ik,)
+            ).fetchall()
+        ]
+        tags = [
+            r["tag"]
+            for r in c.execute(
+                "SELECT tag FROM item_tags WHERE item_key=? ORDER BY lower(tag) ASC", (ik,)
+            ).fetchall()
+        ]
+        atts = [
+            dict(r)
+            for r in c.execute(
+                "SELECT attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at FROM attachments WHERE item_key=? ORDER BY created_at DESC",
+                (ik,),
+            ).fetchall()
+        ]
+        card_row = c.execute(
+            "SELECT item_key, evidence_level, card_json, raw_text, model, updated_at FROM research_cards WHERE item_key=?",
+            (ik,),
+        ).fetchone()
+        card = None
+        if card_row:
+            try:
+                parsed = json.loads(card_row["card_json"] or "{}")
+            except Exception:
+                parsed = {}
+            if parsed:
+                parsed.setdefault("evidence_level", card_row["evidence_level"] or "full_text")
+                card = parsed
+        has_pdf = any(self._resolve_attachment_path(a["file_path"]).is_file() for a in atts)
+        summarized = bool(card) or any(t.lower() == AI_TAG.lower() for t in tags)
+        return {
+            "key": ik,
+            "item_key": ik,
+            "action_key": ik,
+            "zotero_keys": [ik],
+            "duplicate_count": 1,
+            "paper_id": d["paper_id"],
+            "title": d["title"] or "Untitled",
+            "authors": authors,
+            "creators": authors_to_creators(authors),
+            "year": d["year"] or "",
+            "published": d["published"] or d["year"] or "",
+            "journal": d["journal"] or "",
+            "doi": d["doi"] or "",
+            "pmid": d["pmid"] or "",
+            "arxiv_id": d["arxiv_id"] or "",
+            "url": d["url"] or "",
+            "abstract": d["abstract"] or "",
+            "extra": "",
+            "item_type": d["item_type"] or "journalArticle",
+            "date_added": d["date_added"] or "",
+            "updated_at": d["updated_at"] or "",
+            "source_origin": d["source_origin"] or "manual",
+            "user_notes": d["user_notes"] or "",
+            "collection_keys": cols,
+            "tags": [{"tag": t} for t in tags],
+            "attachments": atts,
+            "has_pdf": has_pdf,
+            "card": card,
+            "summarized": summarized,
+        }
+
+    def get_item(self, item_key):
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM items WHERE item_key=?", (str(item_key or ""),)).fetchone()
+            return self._hydrate_item(c, row)
+
+    def add_item(self, meta, collection_keys=None, tags=None, source_origin="manual", deduplicate=True, settings=None):
+        """Insert a paper or merge into an existing duplicate. Returns (item_dict, is_duplicate)."""
+        doi = normalize_doi(meta.get("doi") or meta.get("DOI"))
+        arxiv_id = normalize_arxiv(meta.get("arxiv_id") or "")
+        pmid = normalize_pmid(meta.get("pmid") or "")
+        title = str(meta.get("title") or "").strip() or "Untitled"
+        published = str(meta.get("published") or meta.get("date") or meta.get("year") or "").strip()
+        year = extract_year(meta.get("year") or published)
+        authors = normalize_authors(meta.get("authors") or meta.get("creators") or [])
+        journal = str(meta.get("journal") or "").strip()
+        url = str(meta.get("url") or "").strip()
+        if not url and doi:
+            url = f"https://doi.org/{doi}"
+        elif not url and arxiv_id:
+            url = f"https://arxiv.org/abs/{arxiv_id}"
+        elif not url and pmid:
+            url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+        abstract = str(meta.get("abstract") or meta.get("abstractNote") or "").strip()
+        item_type = str(meta.get("item_type") or meta.get("itemType") or "journalArticle").strip() or "journalArticle"
+        user_notes = str(meta.get("user_notes") or "").strip()
+        clean_tags = _normalize_tags(tags if tags is not None else meta.get("tags"))
+        clean_cols = [str(k).strip() for k in (collection_keys or []) if str(k).strip()]
+        if not clean_cols:
+            clean_cols = [self.get_inbox_key(settings)]
+
+        if deduplicate:
+            existing_key = self.find_duplicate(
+                {"title": title, "year": year, "published": published, "doi": doi, "arxiv_id": arxiv_id, "pmid": pmid, "url": url}
+            )
+            if existing_key:
+                now = _now_iso()
+                with self._conn() as c:
+                    cur = c.execute("SELECT * FROM items WHERE item_key=?", (existing_key,)).fetchone()
+                    updates = {}
+                    for col, val in (
+                        ("doi", doi),
+                        ("pmid", pmid),
+                        ("arxiv_id", arxiv_id),
+                        ("journal", journal),
+                        ("url", url),
+                        ("abstract", abstract),
+                        ("year", year),
+                        ("published", published),
+                    ):
+                        if val and not str(cur[col] or "").strip():
+                            updates[col] = val
+                    if authors and (not cur["authors_json"] or cur["authors_json"] == "[]"):
+                        updates["authors_json"] = json.dumps(authors, ensure_ascii=False)
+                    if updates:
+                        updates["updated_at"] = now
+                        sets_sql = ", ".join(f"{k}=?" for k in updates)
+                        c.execute(f"UPDATE items SET {sets_sql} WHERE item_key=?", (*updates.values(), existing_key))
+                    valid_cols = {
+                        r["collection_key"] for r in c.execute("SELECT collection_key FROM collections").fetchall()
+                    }
+                    for ck in clean_cols:
+                        if ck in valid_cols:
+                            c.execute(
+                                "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                                (existing_key, ck),
+                            )
+                    for tg in clean_tags:
+                        c.execute("INSERT OR IGNORE INTO item_tags(item_key, tag) VALUES(?,?)", (existing_key, tg))
+                return self.get_item(existing_key), True
+
+        pid = compute_paper_id(
+            {"title": title, "year": year, "published": published, "doi": doi, "arxiv_id": arxiv_id, "pmid": pmid, "url": url}
+        )
+        now = _now_iso()
+        ik = _new_key("L_")
+        with self._conn() as c:
+            # Guard against rare paper_id collision when deduplicate=False.
+            if c.execute("SELECT 1 FROM items WHERE paper_id=?", (pid,)).fetchone():
+                pid = f"{pid}:{ik}"
+            c.execute(
+                """INSERT INTO items(
+                    item_key, paper_id, title, authors_json, year, published, journal,
+                    doi, pmid, arxiv_id, url, abstract, item_type, date_added, updated_at, source_origin, user_notes
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    ik,
+                    pid,
+                    title,
+                    json.dumps(authors, ensure_ascii=False),
+                    year,
+                    published,
+                    journal,
+                    doi,
+                    pmid,
+                    arxiv_id,
+                    url,
+                    abstract,
+                    item_type,
+                    now,
+                    now,
+                    str(source_origin or "manual"),
+                    user_notes,
+                ),
+            )
+            valid_cols = {
+                r["collection_key"] for r in c.execute("SELECT collection_key FROM collections").fetchall()
+            }
+            assigned = 0
+            for ck in clean_cols:
+                if ck in valid_cols:
+                    c.execute(
+                        "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                        (ik, ck),
+                    )
+                    assigned += 1
+            if assigned == 0:
+                fallback_inbox = self.get_inbox_key(settings)
+                c.execute(
+                    "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                    (ik, fallback_inbox),
+                )
+            for tg in clean_tags:
+                c.execute("INSERT OR IGNORE INTO item_tags(item_key, tag) VALUES(?,?)", (ik, tg))
+        return self.get_item(ik), False
+
+    def update_item(self, item_key, fields):
+        ik = str(item_key or "").strip()
+        if not ik:
+            raise ValueError("item_key is required")
+        allowed = {}
+        if "title" in fields:
+            t = str(fields.get("title") or "").strip()
+            if not t:
+                raise ValueError("Title cannot be empty")
+            allowed["title"] = t
+        if "authors" in fields or "creators" in fields:
+            raw_a = fields.get("authors") if "authors" in fields else fields.get("creators")
+            allowed["authors_json"] = json.dumps(normalize_authors(raw_a), ensure_ascii=False)
+        if "published" in fields:
+            pub = str(fields.get("published") or "").strip()
+            allowed["published"] = pub
+            if "year" not in fields:
+                allowed["year"] = extract_year(pub)
+        if "year" in fields:
+            allowed["year"] = extract_year(fields.get("year")) or str(fields.get("year") or "").strip()[:4]
+        for k in ("journal", "url", "abstract", "item_type", "user_notes"):
+            if k in fields:
+                allowed[k] = str(fields.get(k) or "").strip()
+        if "abstractNote" in fields and "abstract" not in fields:
+            allowed["abstract"] = str(fields.get("abstractNote") or "").strip()
+        if "doi" in fields or "DOI" in fields:
+            raw_d = fields.get("doi") if "doi" in fields else fields.get("DOI")
+            allowed["doi"] = normalize_doi(raw_d)
+        if "pmid" in fields:
+            allowed["pmid"] = normalize_pmid(fields.get("pmid"))
+        if "arxiv_id" in fields:
+            allowed["arxiv_id"] = normalize_arxiv(fields.get("arxiv_id"))
+
+        with self._conn() as c:
+            cur = c.execute("SELECT * FROM items WHERE item_key=?", (ik,)).fetchone()
+            if not cur:
+                raise KeyError(f"Item not found: {ik}")
+            if allowed:
+                allowed["updated_at"] = _now_iso()
+                sets_sql = ", ".join(f"{k}=?" for k in allowed)
+                c.execute(f"UPDATE items SET {sets_sql} WHERE item_key=?", (*allowed.values(), ik))
+            if "tags" in fields and fields.get("tags") is not None:
+                c.execute("DELETE FROM item_tags WHERE item_key=?", (ik,))
+                for tg in _normalize_tags(fields.get("tags")):
+                    c.execute("INSERT OR IGNORE INTO item_tags(item_key, tag) VALUES(?,?)", (ik, tg))
+            if "collection_keys" in fields and isinstance(fields.get("collection_keys"), list):
+                valid_cols = {
+                    r["collection_key"] for r in c.execute("SELECT collection_key FROM collections").fetchall()
+                }
+                c.execute("DELETE FROM item_collections WHERE item_key=?", (ik,))
+                for ck in fields["collection_keys"]:
+                    if ck in valid_cols:
+                        c.execute(
+                            "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                            (ik, ck),
+                        )
+        return self.get_item(ik)
+
+    def delete_item(self, item_key, delete_files=False):
+        ik = str(item_key or "").strip()
+        if not ik:
+            return False
+        files_to_remove = []
+        with self._conn() as c:
+            row = c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone()
+            if not row:
+                return False
+            if delete_files:
+                for r in c.execute("SELECT file_path FROM attachments WHERE item_key=?", (ik,)).fetchall():
+                    files_to_remove.append(self._resolve_attachment_path(r["file_path"]))
+            c.execute("DELETE FROM items WHERE item_key=?", (ik,))
+            c.execute("DELETE FROM papers WHERE item_key=?", (ik,))
+            c.execute("DELETE FROM kv WHERE key=?", (f"embedding_hash:{ik}",))
+        for p in files_to_remove:
+            try:
+                if p.is_file():
+                    p.unlink()
+            except Exception:
+                pass
+        return True
+
+    def set_item_collections(self, item_key, collection_keys, remove_inbox=False, settings=None):
+        ik = str(item_key or "").strip()
+        inbox_key = self.get_inbox_key(settings)
+        selected = list(dict.fromkeys(str(k).strip() for k in (collection_keys or []) if str(k).strip()))
+        with self._conn() as c:
+            if not c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone():
+                raise KeyError(f"Item not found: {ik}")
+            valid_cols = {
+                r["collection_key"] for r in c.execute("SELECT collection_key FROM collections").fetchall()
+            }
+            selected = [k for k in selected if k in valid_cols]
+            if remove_inbox and inbox_key:
+                selected = [k for k in selected if k != inbox_key]
+                if not selected:
+                    raise ValueError("Cannot remove from Inbox until at least one destination is selected.")
+            c.execute("DELETE FROM item_collections WHERE item_key=?", (ik,))
+            for ck in selected:
+                c.execute(
+                    "INSERT OR IGNORE INTO item_collections(item_key, collection_key) VALUES(?,?)",
+                    (ik, ck),
+                )
+            c.execute("UPDATE items SET updated_at=? WHERE item_key=?", (_now_iso(), ik))
+        return selected
+
+    def add_tag(self, item_key, tag):
+        ik = str(item_key or "").strip()
+        tg = str(tag or "").strip()
+        if not ik or not tg:
+            raise ValueError("item_key and tag are required")
+        with self._conn() as c:
+            if not c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone():
+                raise KeyError(f"Item not found: {ik}")
+            existing = [
+                r["tag"] for r in c.execute("SELECT tag FROM item_tags WHERE item_key=?", (ik,)).fetchall()
+            ]
+            if not any(x.lower() == tg.lower() for x in existing):
+                c.execute("INSERT INTO item_tags(item_key, tag) VALUES(?,?)", (ik, tg))
+                existing.append(tg)
+            existing.sort(key=str.lower)
+        return [{"tag": t} for t in existing]
+
+    def remove_tag(self, item_key, tag):
+        ik = str(item_key or "").strip()
+        tg = str(tag or "").strip()
+        if not ik or not tg:
+            raise ValueError("item_key and tag are required")
+        with self._conn() as c:
+            if not c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone():
+                raise KeyError(f"Item not found: {ik}")
+            c.execute("DELETE FROM item_tags WHERE item_key=? AND lower(tag)=lower(?)", (ik, tg))
+            remaining = [
+                r["tag"]
+                for r in c.execute(
+                    "SELECT tag FROM item_tags WHERE item_key=? ORDER BY lower(tag) ASC", (ik,)
+                ).fetchall()
+            ]
+        return [{"tag": t} for t in remaining]
+
+    # ------------------------------------------------------------------
+    # PDF Attachments
+    # ------------------------------------------------------------------
+
+    def get_pdf_storage_dir(self, settings=None):
+        cfg = self._read_settings(settings)
+        raw = str((cfg.get("automation") or {}).get("pdf_download_directory") or "downloads").strip()
+        p = Path(raw).expanduser()
+        target = p if p.is_absolute() else (self.base_dir / p)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def _resolve_attachment_path(self, raw_path):
+        p = Path(str(raw_path or "")).expanduser()
+        if p.is_absolute():
+            return p
+        return (self.base_dir / p).resolve()
+
+    def attach_pdf(self, item_key, source_path, source="local", original_filename=None, storage_dir=None, settings=None):
+        """Validate, archive, and record a PDF attachment in SQLite."""
+        ik = str(item_key or "").strip()
+        if not ik:
+            raise ValueError("item_key is required")
+        src = Path(source_path).resolve()
+        if not src.is_file() or src.stat().st_size < 512:
+            raise ValueError(f"PDF file is missing or too small: {src}")
+        with open(src, "rb") as f:
+            head = f.read(5)
+        if head[:4] != b"%PDF":
+            raise ValueError("File is not a valid PDF document")
+
+        dest_dir = Path(storage_dir).resolve() if storage_dir else self.get_pdf_storage_dir(settings).resolve()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        fname = safe_pdf_filename(original_filename or src.name)
+        dest = dest_dir / f"{ik}_{fname}"
+        if src != dest:
+            shutil.copy2(src, dest)
+
+        sha = _sha256_file(dest)
+        page_count = 0
+        try:
+            import pymupdf
+
+            doc = pymupdf.open(str(dest))
+            page_count = len(doc)
+            doc.close()
+        except Exception:
+            page_count = 0
+
+        try:
+            stored_path = str(dest.relative_to(self.base_dir.resolve()))
+        except ValueError:
+            stored_path = str(dest)
+
+        att_key = _new_key("A_")
+        now = _now_iso()
+        with self._conn() as c:
+            if not c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone():
+                raise KeyError(f"Item not found: {ik}")
+            # Avoid duplicate identical attachment rows for the same paper.
+            existing = c.execute(
+                "SELECT attachment_key FROM attachments WHERE item_key=? AND sha256=?", (ik, sha)
+            ).fetchone()
+            if existing:
+                att_key = existing["attachment_key"]
+                c.execute(
+                    "UPDATE attachments SET file_path=?, filename=?, source=?, page_count=?, created_at=? WHERE attachment_key=?",
+                    (stored_path, fname, str(source or "local"), page_count, now, att_key),
+                )
+            else:
+                c.execute(
+                    "INSERT INTO attachments(attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (att_key, ik, stored_path, fname, sha, str(source or "local"), page_count, now),
+                )
+            c.execute("UPDATE items SET updated_at=? WHERE item_key=?", (now, ik))
+        return {
+            "attachment_key": att_key,
+            "item_key": ik,
+            "file_path": stored_path,
+            "abs_path": str(dest),
+            "filename": fname,
+            "sha256": sha,
+            "source": str(source or "local"),
+            "page_count": page_count,
+            "created_at": now,
+        }
+
+    def get_primary_pdf(self, item_key):
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at FROM attachments WHERE item_key=? ORDER BY created_at DESC",
+                (str(item_key or ""),),
+            ).fetchall()
+        for r in rows:
+            p = self._resolve_attachment_path(r["file_path"])
+            if p.is_file():
+                d = dict(r)
+                d["abs_path"] = str(p)
+                return d
+        return None
+
+    # ------------------------------------------------------------------
+    # Research Cards
+    # ------------------------------------------------------------------
+
+    def save_research_card(self, item_key, raw_text, card_dict=None, evidence_level=None, model=""):
+        ik = str(item_key or "").strip()
+        if not ik:
+            raise ValueError("item_key is required")
+        raw = str(raw_text or "").strip()
+        if card_dict is None:
+            from .research_card import parse_research_card
+
+            card_dict = parse_research_card(raw)
+        level = evidence_level or (card_dict or {}).get("evidence_level") or (
+            "abstract" if "ABSTRACT-BASED RESEARCH CARD" in raw.upper() else "full_text"
+        )
+        if card_dict is not None:
+            card_dict = dict(card_dict)
+            card_dict["evidence_level"] = level
+        now = _now_iso()
+        with self._conn() as c:
+            if not c.execute("SELECT 1 FROM items WHERE item_key=?", (ik,)).fetchone():
+                raise KeyError(f"Item not found: {ik}")
+            c.execute(
+                """INSERT INTO research_cards(item_key, evidence_level, card_json, raw_text, model, updated_at)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(item_key) DO UPDATE SET
+                    evidence_level=excluded.evidence_level,
+                    card_json=excluded.card_json,
+                    raw_text=excluded.raw_text,
+                    model=excluded.model,
+                    updated_at=excluded.updated_at""",
+                (ik, level, json.dumps(card_dict or {}, ensure_ascii=False), raw, str(model or ""), now),
+            )
+            c.execute("UPDATE items SET updated_at=? WHERE item_key=?", (now, ik))
+        return card_dict
+
+    def get_research_card(self, item_key):
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT item_key, evidence_level, card_json, raw_text, model, updated_at FROM research_cards WHERE item_key=?",
+                (str(item_key or ""),),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            card = json.loads(row["card_json"] or "{}")
+        except Exception:
+            card = {}
+        if not card and row["raw_text"]:
+            from .research_card import parse_research_card
+
+            card = parse_research_card(row["raw_text"])
+        if not card:
+            return None
+        card.setdefault("evidence_level", row["evidence_level"] or "full_text")
+        return card
+
+    def get_research_card_raw(self, item_key):
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT raw_text FROM research_cards WHERE item_key=?", (str(item_key or ""),)
+            ).fetchone()
+        return str(row["raw_text"] or "") if row else ""
+
+    def delete_research_card(self, item_key):
+        with self._conn() as c:
+            c.execute("DELETE FROM research_cards WHERE item_key=?", (str(item_key or ""),))
+
+    # ------------------------------------------------------------------
+    # Dashboard /cache Compatibility Snapshot
+    # ------------------------------------------------------------------
+
+    def build_cache_payload(self, settings=None):
+        """Build the exact /cache JSON structure expected by the frontend and algorithms."""
+        self.ensure_default_collections()
+        catalog = self.collection_catalog(settings)
+        valid_cols = {r["key"]: r for r in catalog}
+        children = {k: [] for k in valid_cols}
+        roots = []
+        for r in catalog:
+            p = r.get("parent")
+            if p and p in valid_cols:
+                children[p].append(r["key"])
+            else:
+                roots.append(r["key"])
+        for ks in children.values():
+            ks.sort(key=lambda k: (valid_cols[k]["sort_order"], valid_cols[k]["name"].lower()))
+        roots.sort(key=lambda k: (valid_cols[k]["sort_order"], valid_cols[k]["name"].lower()))
+
+        items_map = {}
+        aliases = {}
+        record_states = {}
+        direct = {k: [] for k in valid_cols}
+        unfiled_items = []
+        summarized = pending = no_pdf = 0
+
+        with self._conn() as c:
+            item_rows = c.execute("SELECT * FROM items ORDER BY lower(title) ASC").fetchall()
+            ic_map = {}
+            for r in c.execute("SELECT item_key, collection_key FROM item_collections").fetchall():
+                ic_map.setdefault(r["item_key"], []).append(r["collection_key"])
+            tag_map = {}
+            for r in c.execute("SELECT item_key, tag FROM item_tags ORDER BY lower(tag) ASC").fetchall():
+                tag_map.setdefault(r["item_key"], []).append({"tag": r["tag"]})
+            att_map = {}
+            for r in c.execute(
+                "SELECT item_key, file_path FROM attachments ORDER BY created_at DESC"
+            ).fetchall():
+                if r["item_key"] not in att_map and self._resolve_attachment_path(r["file_path"]).is_file():
+                    att_map[r["item_key"]] = True
+            card_map = {}
+            for r in c.execute("SELECT item_key, evidence_level, card_json FROM research_cards").fetchall():
+                try:
+                    parsed = json.loads(r["card_json"] or "{}")
+                except Exception:
+                    parsed = {}
+                if parsed:
+                    parsed.setdefault("evidence_level", r["evidence_level"] or "full_text")
+                    card_map[r["item_key"]] = parsed
+
+            for r in item_rows:
+                ik = r["item_key"]
+                try:
+                    authors = normalize_authors(json.loads(r["authors_json"] or "[]"))
+                except Exception:
+                    authors = []
+                tags = tag_map.get(ik, [])
+                cols = [ck for ck in ic_map.get(ik, []) if ck in valid_cols]
+                card = card_map.get(ik)
+                has_pdf = bool(att_map.get(ik))
+                done = bool(card) or any(str(t.get("tag") or "").lower() == AI_TAG.lower() for t in tags)
+                if done:
+                    summarized += 1
+                elif has_pdf:
+                    pending += 1
+                else:
+                    no_pdf += 1
+                row = {
+                    "key": ik,
+                    "action_key": ik,
+                    "zotero_keys": [ik],
+                    "duplicate_count": 1,
+                    "paper_id": r["paper_id"],
+                    "title": r["title"] or "Untitled",
+                    "year": r["year"] or "",
+                    "published": r["published"] or r["year"] or "",
+                    "date_added": r["date_added"] or "",
+                    "journal": r["journal"] or "",
+                    "doi": r["doi"] or "",
+                    "pmid": r["pmid"] or "",
+                    "arxiv_id": r["arxiv_id"] or "",
+                    "url": r["url"] or "",
+                    "abstract": r["abstract"] or "",
+                    "extra": "",
+                    "tags": tags,
+                    "creators": authors_to_creators(authors),
+                    "authors": authors,
+                    "summarized": done,
+                    "has_pdf": has_pdf,
+                    "card": card,
+                    "collection_keys": cols,
+                    "user_notes": r["user_notes"] or "",
+                    "source_origin": r["source_origin"] or "manual",
+                }
+                items_map[ik] = row
+                aliases[ik] = ik
+                record_states[ik] = {"has_pdf": has_pdf, "summarized": done, "has_card": bool(card)}
+                mini = {
+                    "key": ik,
+                    "title": row["title"],
+                    "year": row["year"],
+                    "summarized": done,
+                    "has_pdf": has_pdf,
+                    "duplicate_count": 1,
+                }
+                if cols:
+                    for ck in cols:
+                        direct[ck].append(dict(mini))
+                else:
+                    unfiled_items.append(dict(mini))
+
+        for rows in direct.values():
+            rows.sort(key=lambda x: (x.get("title") or "").lower())
+
+        def build_node(ck):
+            meta = valid_cols[ck]
+            return {
+                "key": ck,
+                "name": meta["name"],
+                "path": meta["path"],
+                "role": meta.get("role", ""),
+                "items": direct[ck],
+                "children": [build_node(c) for c in children[ck]],
+            }
+
+        tree = [build_node(k) for k in roots]
+        # Safeguard: ensure orphaned papers with zero folder links stay visible.
+        if unfiled_items:
+            unfiled_items.sort(key=lambda x: (x.get("title") or "").lower())
+            tree.append({
+                "key": UNFILED_KEY,
+                "name": "Unfiled",
+                "path": "Unfiled",
+                "role": "",
+                "items": unfiled_items,
+                "children": [],
+            })
+
+        return {
+            "ready": True,
+            "syncing": False,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "tree": tree,
+            "items": items_map,
+            "aliases": aliases,
+            "record_states": record_states,
+            "total": len(items_map),
+            "summarized": summarized,
+            "pending": pending,
+            "no_pdf": no_pdf,
+        }
