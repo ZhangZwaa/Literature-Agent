@@ -14,6 +14,7 @@ user/*.txt
 # Local research state and generated artifacts
 data/
 downloads/
+mirrored_library/
 *.db
 *.sqlite
 *.sqlite3
