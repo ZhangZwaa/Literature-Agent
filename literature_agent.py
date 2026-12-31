@@ -556,6 +556,88 @@ Why useful to me:
 """
 
 
+
+def build_abstract_prompt(title, doi, abstract):
+    """Compact evidence-limited card for papers whose full text is not available."""
+    language = get_output_language()
+    filing_roots = get_filing_roots()
+    language_rule = {
+        "english": "Write the entire output in English only.",
+        "chinese": "Write the entire output in Chinese, preserving standard English scientific terms where useful.",
+        "bilingual": "Write concise English first, then concise Chinese for each substantive section."
+    }[language]
+    roots = "\n".join(f"- {x}" for x in filing_roots)
+    return f"""
+You are a rigorous scientific literature analyst. Create an ABSTRACT-BASED Research Card using ONLY the title, DOI and abstract below.
+
+{language_rule}
+
+USER-EDITABLE ROLE/TAXONOMY INSTRUCTIONS
+{role_prompt_text(BASE_DIR)}
+Classify the paper as Research, Methods, or Review from the supplied evidence, then emphasize that role instruction.
+
+STRICT EVIDENCE RULES
+1. Never invent information or use outside knowledge.
+2. This is abstract-only evidence. Never imply that you read the full paper.
+3. Report only results, sample/data scale, methods, limitations, code/data availability, or other details explicitly stated in the abstract.
+4. If a section is not supported by the abstract, write "Not stated in abstract." Do not infer it.
+5. Keep the card compact. Do not use markdown tables.
+6. Do not write anything after "Why useful to me:".
+
+TITLE: {title}
+DOI: {doi if doi else "Not stated"}
+ABSTRACT:
+{abstract}
+
+REQUIRED OUTPUT
+
+ABSTRACT-BASED RESEARCH CARD
+RESEARCH CARD
+
+[Quick Meta]
+At most THREE short lines. First line: Paper Type | Research Area | Evidence: Abstract-only. Second line: 3-6 core methodology/technology terms separated by " · ". Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence.
+
+[Recommended Collection]
+Recommend at most TWO plausible filing paths using these CURRENT root names exactly:
+{roots}
+Never recommend a 04_Projects root. One path per line.
+
+[Problem]
+What problem or question the abstract says the paper addresses. 1 compact paragraph.
+
+[Approach]
+What the abstract explicitly says the authors did. 1 compact paragraph.
+
+[Results]
+Only abstract-reported findings and quantitative results. If absent, write "Not stated in abstract."
+
+[Limitations]
+Only limitations explicitly stated in the abstract. Otherwise write "Not stated in abstract."
+
+[Reproducibility]
+Only data/code/software/repository information explicitly stated in the abstract. Otherwise write "Not stated in abstract."
+
+[Keywords]
+5-8 English scientific keywords, comma-separated.
+
+[My Notes]
+Why useful to me:
+"""
+
+
+def summarize_abstract(title, doi, abstract, progress=None):
+    abstract = str(abstract or "").strip()
+    if len(abstract) < 80:
+        raise RuntimeError("The paper does not have enough abstract text for an Abstract Card.")
+    if progress:
+        progress("abstract", "Analyzing title + abstract…")
+    prompt = build_abstract_prompt(title, doi, abstract)
+    interaction = gemini.interactions.create(model=MODEL, input=prompt)
+    text = (interaction.output_text or "").strip()
+    if not text:
+        raise RuntimeError("LLM returned an empty Abstract Card.")
+    return text
+
 # ============================================================
 # GEMINI
 # ============================================================

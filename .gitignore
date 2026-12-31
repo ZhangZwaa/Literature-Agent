@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+*secret*
+*token*
 
 # Per-user configuration / research profile
 agent_settings.json

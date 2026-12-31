@@ -35,6 +35,7 @@ def research_card_for_item(agent, item_key):
         if "RESEARCH CARD" not in note.upper():
             continue
         card = {
+            "evidence_level": "abstract" if "ABSTRACT-BASED RESEARCH CARD" in strip_html(note).upper() else "full_text",
             "paper_type": extract_section(note, "Paper Type"),
             "research_area": extract_section(note, "Research Area"),
             "methodology": extract_section(note, "Methodology"),

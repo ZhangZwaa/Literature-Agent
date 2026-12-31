@@ -13,3 +13,15 @@
 .paperViewTitle{font-size:17px;font-weight:700;line-height:1.35;margin:12px 0 8px}.paperOverview{font-size:13px;line-height:1.55}.paperBadges{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.paperBadge{display:inline-block;padding:4px 8px;border-radius:999px;background:#eaf2ff;color:#2459a9;font-size:12px;font-weight:650}.paperBadge.subtle{background:#f1f3f5;color:#4f5963}.paperFacts{display:grid;grid-template-columns:1fr;gap:4px;background:#f8fafc;border-radius:8px;padding:9px 11px}.paperAbstract{margin-top:8px;border:1px solid #e4e8ed;border-radius:8px;padding:8px 10px}.paperAbstract summary{cursor:pointer}.paperAbstract>div{margin-top:8px;max-height:180px;overflow:auto;white-space:pre-wrap}.paperActivity{margin-top:12px;border-top:1px solid #e8ebee;padding-top:10px;font-size:13px}.paperSectionTitle{font-weight:700;margin-bottom:5px}.paperActivityRow{padding:3px 0}.paperComparisonLinks{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.paperComparisonLinks a{cursor:pointer;color:#1769e0;background:#f3f7fd;border-radius:6px;padding:4px 7px}.paperNext{margin-top:9px;padding:8px 10px;background:#fff7e6;border-radius:7px}.paperCardArea{height:auto;max-height:390px;margin-top:14px;border-top:1px solid #e8ebee;padding-top:12px}.paperNoCard{padding:10px 0}.cardpane{min-height:430px}
 
 .relatedMeta{font-size:13px;color:#69727b;margin:8px 0 4px;padding:8px 10px;background:#f7f8fa;border-radius:8px}.relatedRow{padding:10px 4px;border-top:1px solid #eee;line-height:1.45;cursor:pointer}.relatedRow:hover{background:#f7f9fc}
+
+.attentionGroup{padding:10px 0;border-top:1px solid #e7e9ed}.attentionGroup:first-child{border-top:0}.attentionRow{padding:8px 10px;margin-top:5px;border-radius:8px;cursor:pointer;background:#f7f8fa}.attentionRow:hover{background:#eef4ff}
+
+.paperTags{display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}.paperTag{display:inline-flex;gap:4px;align-items:center;padding:2px 7px;border:1px solid #dfe3e8;border-radius:999px;background:#f7f8fa;font-size:12px}.paperTag button{border:0;background:transparent;padding:0;cursor:pointer;color:#69727b;font-size:14px}.paperFacts details{display:inline}
+
+/* v1.9.6 Paper reading mode */
+body.paper-reading-mode .workspace{grid-template-columns:1fr}
+body.paper-reading-mode .workspace> .panel:first-child{display:none}
+body.paper-reading-mode .workspace .cardpane{min-height:calc(100vh - 70px)}
+body.paper-reading-mode .paperCardArea{max-height:none}
+body.paper-reading-mode .researchScroll{height:calc(100vh - 360px);min-height:520px}
+body.paper-reading-mode .wrap{max-width:1500px}

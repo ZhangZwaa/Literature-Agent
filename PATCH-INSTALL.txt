@@ -1,0 +1,12 @@
+Literature Agent v1.12.2 Retrieval Stability
+
+Copy/overwrite these files preserving folders, then restart the app.
+
+Fixes:
+- arXiv native query/transport and 3-second API pacing
+- Semantic Scholar 429 cooldown
+- final duplicate invariant by DOI or exact normalized title
+- far-future uncorroborated dates no longer win newest ranking
+- Quick Search no longer receives personal-library affinity bonus
+- Source Router Tier 1/Tier 2 is visible in Preview
+- one bounded retry for transient local Planner timeout
