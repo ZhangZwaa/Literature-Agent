@@ -145,7 +145,6 @@ async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys
 async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){}}
 async function refreshTrees(){let x=await api('/cache');libraryItemsMap=x.items||{};treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));_populateLibFilterTags();renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}}
 async function selectItem(k){
-exitLibraryExpandMode();
 selectedKey=k;renderLibrary();
 let title='';for(const root of treeData){const q=[root];while(q.length){const n=q.shift(),hit=(n.items||[]).find(p=>p.key===k);if(hit){title=hit.title;break}q.push(...(n.children||[]))}if(title)break}
 selectedTitleText=title||'Selected paper';locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;
