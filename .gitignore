@@ -13,6 +13,7 @@ user/*.txt
 
 # Local research state and generated artifacts
 data/
+Paper/
 downloads/
 mirrored_library/
 *.db
