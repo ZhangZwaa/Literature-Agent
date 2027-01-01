@@ -1,9 +1,16 @@
 from pathlib import Path
 import json, urllib.request, urllib.parse
 
-DEFAULT={"enabled":False,"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"","use_for_watch_compile":True,"fallback_to_primary":True,"timeout_seconds":45}
+DEFAULT={"enabled":False,"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"","use_for_watch_compile":True,"fallback_to_primary":True,"timeout_seconds":45,"num_ctx":16384}
 ALLOWED_SOURCES={"pubmed","europe_pmc","arxiv","biorxiv","medrxiv"}
 ALLOWED_FREQ={"daily","weekly","biweekly","monthly"}
+
+def _clamp_num_ctx(val):
+    try:
+        n=int(val) if val not in (None,"") else 16384
+    except (TypeError,ValueError):
+        n=16384
+    return max(2048,min(131072,n))
 
 class LocalLLM:
     def __init__(self,path): self.path=Path(path); self.config=self._read()
@@ -12,12 +19,14 @@ class LocalLLM:
         try:
             if self.path.exists(): x.update(json.loads(self.path.read_text(encoding="utf-8")))
         except Exception: pass
+        x['num_ctx']=_clamp_num_ctx(x.get('num_ctx'))
         return x
     def public_config(self): return dict(self.config)
     def save_config(self,data):
         x=dict(self.config); x.update({k:data[k] for k in DEFAULT if k in data})
         if x['provider'] not in ('ollama','openai_compatible'): raise ValueError('provider must be ollama or openai_compatible')
         x['endpoint']=str(x.get('endpoint') or '').rstrip('/'); x['model']=str(x.get('model') or '').strip(); x['timeout_seconds']=max(5,min(180,int(x.get('timeout_seconds') or 45)))
+        x['num_ctx']=_clamp_num_ctx(x.get('num_ctx'))
         if not x['model']:
             x['enabled']=False
         elif 'enabled' not in data:
@@ -71,13 +80,15 @@ class LocalLLM:
         model=self.config.get('model','')
         if not model: raise ValueError('Local model is not configured')
         if self.config['provider']=='ollama':
-            x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False},timeout=timeout); return str(x.get('response') or '').strip()
+            num_ctx=_clamp_num_ctx(self.config.get('num_ctx'))
+            x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False,'options':{'num_ctx':num_ctx}},timeout=timeout); return str(x.get('response') or '').strip()
         x=self._request('/v1/chat/completions',{'model':model,'messages':[{'role':'user','content':prompt}]},timeout=timeout); return str(x['choices'][0]['message']['content']).strip()
     def generate_json(self,prompt):
         model=self.config.get('model','')
         if not model: raise ValueError('Local model is not configured')
         if self.config['provider']=='ollama':
-            x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False,'format':'json','options':{'temperature':0}}); return str(x.get('response') or '').strip()
+            num_ctx=_clamp_num_ctx(self.config.get('num_ctx'))
+            x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False,'format':'json','options':{'temperature':0,'num_ctx':num_ctx}}); return str(x.get('response') or '').strip()
         x=self._request('/v1/chat/completions',{'model':model,'temperature':0,'response_format':{'type':'json_object'},'messages':[{'role':'user','content':prompt}]}); return str(x['choices'][0]['message']['content']).strip()
 
 def validate_watch_proposal(p,current,profile):

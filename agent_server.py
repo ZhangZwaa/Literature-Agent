@@ -11,17 +11,19 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import hashlib
+import shutil
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.2.0"
+SERVICE_VERSION = "2.3.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -35,6 +37,7 @@ COMPARISONS_FILE = BASE_DIR / "data" / "comparisons.json"
 RELATED_RESULTS_FILE = BASE_DIR / "data" / "related_results.json"
 KNOWLEDGE_SESSIONS_FILE = BASE_DIR / "data" / "knowledge_sessions.json"
 DOWNLOAD_DIR = BASE_DIR / "data" / "pdfs"
+STAGED_UPLOADS_DIR = BASE_DIR / "data" / "staged_uploads"
 
 def _download_dir():
     raw=str((read_settings().get('automation') or {}).get('pdf_download_directory','data/pdfs')).strip() if 'read_settings' in globals() else 'data/pdfs'
@@ -52,6 +55,8 @@ from core.local_library import (
     LocalLibrary,
     fetch_metadata_by_identifier,
     extract_pdf_metadata,
+    inspect_pdf_document,
+    check_pdf_match_for_item,
     parse_identifier,
     normalize_doi,
     normalize_arxiv,
@@ -61,7 +66,7 @@ from core.local_library import (
 from core.embeddings import index_paper, related_local, sync_cache_index
 from core.knowledge_service import retrieve as knowledge_retrieve, build_prompt as knowledge_build_prompt
 from core.metadata_enrichment import enrich_metadata
-from core.research_card import research_card_for_item, strip_html, clear_card_cache
+from core.research_card import research_card_for_item, strip_html, clear_card_cache, parse_filing_recommendations
 from core.settings_service import configure as configure_settings, deep_merge as _deep_merge, read_settings, write_settings, read_profile, write_profile, read_prompts, write_prompts
 from sources.common import http_text as _http_text, parse_iso as _parse_iso, source_search_plan as _source_search_plan
 from sources.pubmed import search as _pubmed_search
@@ -78,7 +83,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -1961,13 +1966,17 @@ def item_memory(item_key):
     if not has_pdf: activity.append({'type':'pdf','label':'PDF still needed'})
     if in_inbox: activity.append({'type':'filing','label':'Needs filing'})
     if not in_inbox and locs: activity.append({'type':'filing','label':'Filed · '+ ' · '.join(locs[:2])})
+    filing_recs = parse_filing_recommendations(
+        (row.get('card') or {}).get('recommended_collection') or '',
+        existing_catalog=_lib().collection_catalog(read_settings()),
+    )
     return jsonify(ok=True,paper_id=pid,item={
         'key':item_key,'title':row.get('title','Untitled'),'year':row.get('year',''),'published':row.get('published',''),
         'date_added':row.get('date_added',''),'doi':row.get('doi',''),'url':row.get('url',''),'abstract':row.get('abstract',''),
         'authors':row.get('authors') or [],'tags':row.get('tags') or [],'journal':row.get('journal',''),'pmid':row.get('pmid',''),'arxiv_id':row.get('arxiv_id',''),'user_notes':row.get('user_notes',''),
         'has_pdf':has_pdf,'has_card':has_card,'card_evidence':evidence_level,'locations':locs,'in_inbox':in_inbox,
         'classifications':mem.get('classifications') or {},'card':row.get('card'),'zotero_keys':row.get('zotero_keys') or [item_key],'duplicate_count':int(row.get('duplicate_count') or 1)
-    },activity=activity,comparisons=comparisons,related_count=related_count,next_action=next_action)
+    },activity=activity,comparisons=comparisons,related_count=related_count,next_action=next_action,filing_recommendations=filing_recs)
 
 @app.get('/library/tags')
 def library_tags():
@@ -2306,6 +2315,7 @@ def library_upload_pdf():
                 'duplicate': is_dup,
                 'doi': item.get('doi', ''),
                 'page_count': att.get('page_count', 0),
+                'metadata_warning': str(meta.get('metadata_warning') or ''),
             })
         except Exception as exc:
             errors.append({'filename': fname, 'error': f'{type(exc).__name__}: {exc}'})
@@ -2320,10 +2330,78 @@ def library_upload_pdf():
         _refresh_dashboard_snapshot()
     if not results and errors:
         return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
+    warnings = [r['metadata_warning'] for r in results if r.get('metadata_warning')]
     msg = f"Uploaded {len(results)} PDF(s)"
+    if warnings:
+        msg += f" · {len(warnings)} metadata warning(s)"
     if errors:
         msg += f" · {len(errors)} failed"
-    return jsonify(ok=True, message=msg, results=results, errors=errors)
+    return jsonify(ok=True, message=msg, results=results, warnings=warnings, errors=errors)
+
+
+def _validate_upload_token(token):
+    tok = str(token or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', tok):
+        return ''
+    return tok
+
+
+def _staged_paths_for_token(token):
+    tok = _validate_upload_token(token)
+    if not tok:
+        return None, None
+    root = STAGED_UPLOADS_DIR.resolve()
+    pdf_path = (root / f'{tok}.pdf').resolve()
+    meta_path = (root / f'{tok}.json').resolve()
+    if pdf_path.parent != root or meta_path.parent != root:
+        return None, None
+    return pdf_path, meta_path
+
+
+def _cleanup_expired_staged_uploads(max_age_seconds=1800):
+    try:
+        if not STAGED_UPLOADS_DIR.is_dir():
+            return
+        cutoff = time.time() - max_age_seconds
+        for p in STAGED_UPLOADS_DIR.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _stage_pdf_upload(src_path, target_item_key, filename, detected_meta, matched_paper):
+    _cleanup_expired_staged_uploads()
+    STAGED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    pdf_dest, meta_dest = _staged_paths_for_token(token)
+    shutil.copy2(str(src_path), str(pdf_dest))
+    sidecar = {
+        'token': token,
+        'target_item_key': str(target_item_key),
+        'filename': str(filename or 'paper.pdf'),
+        'created_at': datetime.now().isoformat(timespec='seconds'),
+        'detected_pdf': detected_meta,
+        'matched_paper': matched_paper,
+    }
+    meta_dest.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding='utf-8')
+    return token
+
+
+def _remove_staged_upload(token):
+    pdf_path, meta_path = _staged_paths_for_token(token)
+    for p in (pdf_path, meta_path):
+        if p is not None:
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
 
 
 @app.get('/item/<item_key>/pdf')
@@ -2337,7 +2415,7 @@ def item_pdf_get(item_key):
 
 @app.post('/item/<item_key>/pdf')
 def item_pdf_upload(item_key):
-    """Upload or replace the local PDF attached to an existing paper."""
+    """Upload or replace the local PDF attached to an existing paper, with mismatch guard."""
     lib = _lib()
     item = lib.get_item(item_key)
     if not item:
@@ -2345,18 +2423,66 @@ def item_pdf_upload(item_key):
     f = request.files.get('file')
     if not f:
         return jsonify(ok=False, message='PDF file is required'), 400
+    force = str(request.form.get('force') or request.args.get('force') or '').lower() in ('1', 'true', 'yes')
     fname = str(f.filename or 'paper.pdf').strip() or 'paper.pdf'
-    storage_dir = lib.get_pdf_storage_dir(read_settings())
+    settings = read_settings()
+    storage_dir = lib.get_pdf_storage_dir(settings)
     tmp_path = storage_dir / f".replace_{int(time.time() * 1000)}_{safe_pdf_filename(fname)}"
     try:
         f.save(str(tmp_path))
+        if tmp_path.stat().st_size < 512:
+            return jsonify(ok=False, message='Uploaded file is empty or too small'), 400
+        with open(tmp_path, 'rb') as fp:
+            if fp.read(4) != b'%PDF':
+                return jsonify(ok=False, message='File is not a valid PDF document'), 400
+
+        if not force:
+            inspected = inspect_pdf_document(tmp_path, fallback_filename=fname)
+            check = check_pdf_match_for_item(item, inspected, library=lib)
+            if check['mismatch']:
+                detected_summary = {
+                    'title': inspected.get('detected_title') or 'Untitled',
+                    'doi': inspected.get('doi') or '',
+                    'arxiv_id': inspected.get('arxiv_id') or '',
+                    'pmid': inspected.get('pmid') or '',
+                    'page_count': int(inspected.get('page_count') or 0),
+                    'filename': fname,
+                }
+                current_summary = {
+                    'key': item['key'],
+                    'title': item.get('title') or 'Untitled',
+                    'year': item.get('year') or '',
+                    'doi': item.get('doi') or '',
+                    'arxiv_id': item.get('arxiv_id') or '',
+                    'pmid': item.get('pmid') or '',
+                    'has_pdf': bool(item.get('has_pdf')),
+                }
+                token = _stage_pdf_upload(
+                    tmp_path,
+                    item_key,
+                    fname,
+                    detected_summary,
+                    check.get('matched_paper'),
+                )
+                return jsonify(
+                    ok=False,
+                    mismatch=True,
+                    upload_token=token,
+                    reason=check['reason'],
+                    similarity=check['similarity'],
+                    current_paper=current_summary,
+                    detected_pdf=detected_summary,
+                    matched_paper=check.get('matched_paper'),
+                    message='Uploaded PDF does not appear to match the current paper.',
+                ), 409
+
         att = lib.attach_pdf(
             item_key,
             tmp_path,
             source='upload',
             original_filename=fname,
             storage_dir=storage_dir,
-            settings=read_settings(),
+            settings=settings,
         )
         _refresh_dashboard_snapshot()
         return jsonify(ok=True, message=f"PDF attached: {att['filename']}", attachment=att)
@@ -2370,6 +2496,124 @@ def item_pdf_upload(item_key):
                 tmp_path.unlink()
         except Exception:
             pass
+
+
+@app.post('/item/<item_key>/pdf/resolve')
+def item_pdf_resolve(item_key):
+    """Resolve a staged PDF mismatch upload (cancel, import_new, attach_matched, force_replace)."""
+    data = request.get_json(silent=True) or {}
+    tok = _validate_upload_token(data.get('upload_token') or '')
+    action = str(data.get('action') or '').strip().lower()
+    if not tok:
+        return jsonify(ok=False, message='Invalid upload token.'), 400
+    if action not in ('cancel', 'import_new', 'attach_matched', 'force_replace'):
+        return jsonify(ok=False, message='Invalid resolution action.'), 400
+
+    staged_pdf, staged_meta = _staged_paths_for_token(tok)
+    if not staged_pdf or not staged_meta or not staged_meta.is_file():
+        return jsonify(ok=False, message='Staged upload expired or was not found.'), 404
+
+    try:
+        sidecar = json.loads(staged_meta.read_text(encoding='utf-8'))
+    except Exception:
+        _remove_staged_upload(tok)
+        return jsonify(ok=False, message='Staged upload metadata is corrupted.'), 400
+
+    if str(sidecar.get('target_item_key') or '') != str(item_key):
+        return jsonify(ok=False, message='Upload token does not match the target paper.'), 403
+
+    if action == 'cancel':
+        _remove_staged_upload(tok)
+        return jsonify(ok=True, action='cancel', message='PDF replacement cancelled.')
+
+    if not staged_pdf.is_file():
+        _remove_staged_upload(tok)
+        return jsonify(ok=False, message='Staged PDF file is missing.'), 404
+
+    lib = _lib()
+    settings = read_settings()
+    storage_dir = lib.get_pdf_storage_dir(settings)
+    orig_name = str(sidecar.get('filename') or 'paper.pdf')
+
+    try:
+        if action == 'force_replace':
+            if not lib.get_item(item_key):
+                return jsonify(ok=False, message='Target paper not found.'), 404
+            att = lib.attach_pdf(
+                item_key,
+                staged_pdf,
+                source='upload',
+                original_filename=orig_name,
+                storage_dir=storage_dir,
+                settings=settings,
+            )
+            _refresh_dashboard_snapshot()
+            return jsonify(ok=True, action='force_replace', item_key=item_key, attachment=att, message=f"PDF replaced: {att['filename']}")
+
+        if action == 'attach_matched':
+            matched_key = str(data.get('matched_item_key') or ((sidecar.get('matched_paper') or {}).get('key') or '')).strip()
+            if not matched_key:
+                return jsonify(ok=False, message='No matched paper available for attachment.'), 400
+            matched_item = lib.get_item(matched_key)
+            if not matched_item:
+                return jsonify(ok=False, message='Matched paper was not found in the library.'), 404
+            att = lib.attach_pdf(
+                matched_key,
+                staged_pdf,
+                source='upload',
+                original_filename=orig_name,
+                storage_dir=storage_dir,
+                settings=settings,
+            )
+            _refresh_dashboard_snapshot()
+            return jsonify(
+                ok=True,
+                action='attach_matched',
+                item_key=matched_key,
+                attachment=att,
+                message=f"PDF attached to matched paper: {matched_item.get('title') or matched_key}",
+            )
+
+        # action == 'import_new': exact same ingestion pipeline as + Add Paper PDF upload.
+        online_lookup = bool(data.get('online_lookup', True))
+        meta = extract_pdf_metadata(staged_pdf, fallback_filename=orig_name, online_lookup=online_lookup)
+        new_item, is_dup = lib.add_item(
+            meta,
+            source_origin='pdf_upload',
+            deduplicate=True,
+            settings=settings,
+        )
+        att = lib.attach_pdf(
+            new_item['key'],
+            staged_pdf,
+            source='upload',
+            original_filename=orig_name,
+            storage_dir=storage_dir,
+            settings=settings,
+        )
+        _refresh_dashboard_snapshot()
+        warning = str(meta.get('metadata_warning') or '')
+        msg = (
+            f"Merged into existing paper: {new_item['title']}"
+            if is_dup
+            else f"Imported as new paper: {new_item['title']}"
+        )
+        return jsonify(
+            ok=True,
+            action='import_new',
+            item_key=new_item['key'],
+            item=new_item,
+            duplicate=is_dup,
+            attachment=att,
+            metadata_warning=warning,
+            message=msg,
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+    finally:
+        _remove_staged_upload(tok)
 
 
 @app.put('/item/<item_key>')
@@ -3565,7 +3809,7 @@ def _startup_self_check():
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/watch/compile'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/item/<item_key>/pdf/resolve','/watch/compile'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

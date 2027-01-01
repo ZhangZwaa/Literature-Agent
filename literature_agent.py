@@ -257,18 +257,17 @@ def find_pdf_attachment(item_key):
 def extract_pdf_text(pdf_path):
     if pymupdf is None:
         raise RuntimeError("PyMuPDF (pymupdf) is required to extract text from PDFs.")
-    document = pymupdf.open(pdf_path)
     pages = []
-    for page_number, page in enumerate(document, start=1):
-        text = page.get_text("text")
-        if not text.strip():
-            continue
-        pages.append(
-            f"\n\n"
-            f"===== PAGE {page_number} ====="
-            f"\n\n{text}"
-        )
-    document.close()
+    with pymupdf.open(pdf_path) as document:
+        for page_number, page in enumerate(document, start=1):
+            text = page.get_text("text")
+            if not text.strip():
+                continue
+            pages.append(
+                f"\n\n"
+                f"===== PAGE {page_number} ====="
+                f"\n\n{text}"
+            )
     return "".join(pages)
 
 
@@ -317,10 +316,38 @@ def get_filing_roots():
         return [fallback[r] for r in ("research", "methods", "review")]
 
 
+def get_existing_filing_paths(max_paths=120):
+    """Return existing user filing folder paths excluding Inbox and its descendants."""
+    try:
+        catalog = library.collection_catalog()
+        inbox_key = library.get_inbox_key()
+        excluded = {inbox_key} if inbox_key else set()
+        # Exclude any subfolders nested under Inbox.
+        changed = True
+        while changed:
+            changed = False
+            for row in catalog:
+                if row.get("parent") in excluded and row["key"] not in excluded:
+                    excluded.add(row["key"])
+                    changed = True
+        paths = []
+        for row in catalog:
+            if row["key"] in excluded or row["key"] == "__unfiled__":
+                continue
+            if str(row.get("role") or "").strip().lower() == "inbox":
+                continue
+            paths.append(str(row["path"]))
+        return paths[:max_paths]
+    except Exception:
+        return get_filing_roots()
+
+
 def build_prompt(title, doi, paper_text):
     language = get_output_language()
     filing_roots = get_filing_roots()
     filing_roots_text = "\n".join(f"- {name}" for name in filing_roots)
+    existing_paths = get_existing_filing_paths()
+    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else filing_roots_text
     language_rule = {
         "english": "Write the entire output in English only.",
         "chinese": "Write the entire output in Chinese, preserving standard English scientific terms where useful.",
@@ -371,9 +398,14 @@ Third line: Citation: up to three roles from Background / Methods / Supporting E
 Do not include rationales here.
 
 [Recommended Collection]
-Recommend at most TWO plausible filing paths. The CURRENT allowed root collection names are:
+Prioritize reusing existing folders so the library does not fragment into one-paper-per-folder.
+CURRENT ALLOWED ROOTS (never recommend a 04_Projects root):
 {filing_roots_text}
-Use these root names EXACTLY as written above; their suffixes are user-renamable. Never invent an old root name. Never recommend a 04_Projects root. One path per line.
+CURRENT EXISTING FOLDERS (excluding 00_Inbox):
+{existing_paths_text}
+Output EXACTLY two lines:
+Existing Folder: <Choose 1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from CURRENT EXISTING FOLDERS above. Write NONE if no existing folder fits reasonably well.>
+New Folder Suggestion: <Write NONE if an existing folder fits well. Suggest at most ONE broader reusable topic-level path under an existing root (e.g. 01_Research -> Broad Topic) ONLY when genuinely needed. Never invent narrow single-paper-specific folder names.>
 
 [Problem]
 In one compact paragraph, explain the concrete scientific/technical problem, why it matters, and what limitation in prior work motivates this paper. Usually 2-4 sentences.
@@ -402,12 +434,14 @@ def build_abstract_prompt(title, doi, abstract):
     """Compact evidence-limited card for papers whose full text is not available."""
     language = get_output_language()
     filing_roots = get_filing_roots()
+    existing_paths = get_existing_filing_paths()
     language_rule = {
         "english": "Write the entire output in English only.",
         "chinese": "Write the entire output in Chinese, preserving standard English scientific terms where useful.",
         "bilingual": "Write concise English first, then concise Chinese for each substantive section."
     }[language]
     roots = "\n".join(f"- {x}" for x in filing_roots)
+    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else roots
     return f"""
 You are a rigorous scientific literature analyst. Create an ABSTRACT-BASED Research Card using ONLY the title, DOI and abstract below.
 
@@ -439,9 +473,14 @@ RESEARCH CARD
 At most THREE short lines. First line: Paper Type | Research Area | Evidence: Abstract-only. Second line: 3-6 core methodology/technology terms separated by " · ". Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence.
 
 [Recommended Collection]
-Recommend at most TWO plausible filing paths using these CURRENT root names exactly:
+Prioritize reusing existing folders. Never recommend a 04_Projects root.
+CURRENT ALLOWED ROOTS:
 {roots}
-Never recommend a 04_Projects root. One path per line.
+CURRENT EXISTING FOLDERS (excluding 00_Inbox):
+{existing_paths_text}
+Output EXACTLY two lines:
+Existing Folder: <Choose 1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from CURRENT EXISTING FOLDERS above. Write NONE if no existing folder fits reasonably well.>
+New Folder Suggestion: <Write NONE if an existing folder fits well. Suggest at most ONE broader reusable topic-level path under an existing root ONLY when genuinely needed. Never invent narrow single-paper-specific folder names.>
 
 [Problem]
 What problem or question the abstract says the paper addresses. 1 compact paragraph.

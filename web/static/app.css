@@ -44,3 +44,31 @@ body.paper-reading-mode .wrap{max-width:1500px}
 .paperNotesBox{margin-top:10px;border:1px solid #e4e8ed;border-radius:8px;padding:9px 11px;background:#fafbfc}
 .paperNotesHeader{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:13px}
 .paperNotesBox textarea{width:100%;padding:7px 9px;border:1px solid #cfd6dd;border-radius:7px;font:inherit;font-size:13px;resize:vertical;background:#fff}
+
+/* v2.3.0 Stage 3 toast, Library expand, hover +, PDF mismatch, smart filing */
+.toastBanner{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2000;display:flex;align-items:center;gap:12px;max-width:min(680px,92vw);padding:10px 14px;border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.22);font-size:13px;font-weight:600;line-height:1.4;color:#fff;background:#1f2937}
+.toastBanner.toast-ok{background:#137333}
+.toastBanner.toast-err{background:#b3261e}
+.toastBanner.toast-warn{background:#b45309}
+.toastBanner.toast-info{background:#1f2937}
+.toastBanner .toastClose{background:transparent;color:#fff;border:0;padding:0 4px;font-size:18px;line-height:1;cursor:pointer;opacity:.88}
+.toastBanner .toastClose:hover{opacity:1}
+
+body.library-expanded-mode .workspace{grid-template-columns:1fr}
+body.library-expanded-mode .workspace .cardpane{display:none}
+body.library-expanded-mode .wrap{max-width:1500px}
+body.library-expanded-mode .compacttree{max-height:calc(100vh - 220px);min-height:460px}
+
+.libnewfolder{margin:3px 0 4px 28px;flex-wrap:wrap}
+.libnewfolder input{max-width:260px}
+
+.mismatchGrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.mismatchCard{border:1px solid #dfe3e8;border-radius:9px;padding:11px 12px;background:#fafbfc;font-size:13px;line-height:1.5}
+.mismatchCard h3{margin:0 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:#4f5963}
+.mismatchMatched{margin-top:10px;padding:9px 11px;border:1px solid #b7dfc2;background:#eef8f1;border-radius:8px;font-size:13px;color:#137333}
+@media(max-width:680px){.mismatchGrid{grid-template-columns:1fr}}
+
+.recGroup{margin-top:6px}
+.recGroup:first-child{margin-top:4px}
+.recBadgeExisting{display:inline-block;padding:1px 7px;border-radius:999px;background:#e6f4ea;color:#137333;font-size:11px;font-weight:700;margin-right:5px}
+.recBadgeNew{display:inline-block;padding:1px 7px;border-radius:999px;background:#e8eef5;color:#2459a9;font-size:11px;font-weight:700;margin-right:5px}

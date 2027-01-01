@@ -30,6 +30,205 @@ def extract_section(text, name):
     return m.group(1).strip() if m else ""
 
 
+_NONE_VALUES = {
+    "",
+    "none",
+    "n/a",
+    "na",
+    "none needed",
+    "no suggestion",
+    "no match",
+    "no matching folder",
+    "null",
+    "-",
+}
+
+
+def _is_none_value(text):
+    """Return True when a model recommendation value explicitly indicates empty/none."""
+    cleaned = re.sub(r"[.\s]+$", "", str(text or "").strip()).lower()
+    cleaned = re.sub(r"^`+|`+$", "", cleaned).strip()
+    return cleaned in _NONE_VALUES
+
+
+def _norm_folder_path(raw):
+    text = str(raw or "").replace("→", "->").replace("/", "->")
+    text = re.sub(r"^(?:[\-\*\u2022]+\s+|\d+[\.\)]\s+)", "", text.strip())
+    parts = [p.strip() for p in text.split("->") if p.strip()]
+    return " -> ".join(parts)
+
+
+def _split_rec_entries(raw):
+    """Split one recommendation field value into discrete folder paths."""
+    s = str(raw or "").strip()
+    if _is_none_value(s):
+        return []
+    chunks = []
+    for line in re.split(r"[\r\n;]+", s):
+        line = line.strip()
+        if not line or _is_none_value(line):
+            continue
+        # Handle concatenated legacy recommendations separated by numeric roots.
+        sub_parts = re.split(r"\s+(?=\d{2}_[A-Za-z0-9])", line)
+        for sp in sub_parts:
+            p = _norm_folder_path(sp)
+            if p and not _is_none_value(p):
+                chunks.append(p)
+    return chunks
+
+
+def _build_catalog_lookup(existing_catalog):
+    """Build exact lowercase lookup and numeric-prefix root resolver from collection_catalog()."""
+    by_path_lower = {}
+    roots_by_prefix = {}
+    for row in existing_catalog or []:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("key") or row.get("collection_key") or "").strip()
+        path = _norm_folder_path(row.get("path") or row.get("name") or "")
+        if not key or not path or key == "__unfiled__":
+            continue
+        role = str(row.get("role") or "").strip().lower()
+        if role == "inbox":
+            continue
+        by_path_lower[path.lower()] = {"key": key, "path": path}
+        parts = row.get("parts") or [p.strip() for p in path.split(" -> ") if p.strip()]
+        if len(parts) == 1:
+            m = re.match(r"^(\d{2})(?:[_\- &]|$)", parts[0])
+            if m:
+                roots_by_prefix.setdefault(m.group(1), []).append(parts[0])
+    return by_path_lower, roots_by_prefix
+
+
+def _resolve_renamed_root(path, roots_by_prefix):
+    parts = [p.strip() for p in path.split(" -> ") if p.strip()]
+    if not parts:
+        return path
+    m = re.match(r"^(\d{2})(?:[_\- &]|$)", parts[0])
+    if m and len(roots_by_prefix.get(m.group(1), [])) == 1:
+        parts[0] = roots_by_prefix[m.group(1)][0]
+        return " -> ".join(parts)
+    return path
+
+
+def parse_filing_recommendations(raw_text, existing_catalog=None):
+    """Parse [Recommended Collection] into verified existing folders and optional new suggestions.
+
+    Strictly treats NONE / None / N/A as empty and verifies existing folder claims
+    against existing_catalog when supplied. Fully backward-compatible with legacy cards.
+    """
+    if isinstance(raw_text, dict):
+        text = str(raw_text.get("recommended_collection") or "").strip()
+    else:
+        text = str(raw_text or "").strip()
+    if not text:
+        return {"existing": [], "suggested_new": [], "is_legacy": False}
+
+    by_path_lower, roots_by_prefix = _build_catalog_lookup(existing_catalog)
+    has_catalog = existing_catalog is not None
+
+    def match_existing(candidate_path):
+        norm = _norm_folder_path(candidate_path)
+        if not norm or _is_none_value(norm):
+            return None
+        if not has_catalog:
+            return None
+        hit = by_path_lower.get(norm.lower())
+        if hit:
+            return hit
+        resolved = _resolve_renamed_root(norm, roots_by_prefix)
+        return by_path_lower.get(resolved.lower())
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    has_structured = any(
+        re.match(r"^(?:existing\s+folder|new\s+folder\s+suggestion)\s*:", ln, re.I)
+        for ln in lines
+    )
+
+    existing_out = []
+    seen_existing = set()
+    new_out = []
+    seen_new = set()
+
+    def add_existing(entry):
+        ident = entry["key"] or entry["path"].lower()
+        if ident not in seen_existing and len(existing_out) < 2:
+            seen_existing.add(ident)
+            existing_out.append({"key": entry["key"], "path": entry["path"]})
+
+    def add_new(path_str):
+        norm = _norm_folder_path(path_str)
+        if not norm or _is_none_value(norm):
+            return
+        resolved = _resolve_renamed_root(norm, roots_by_prefix) if roots_by_prefix else norm
+        if resolved.lower() not in seen_new and len(new_out) < 2:
+            seen_new.add(resolved.lower())
+            new_out.append(resolved)
+
+    if has_structured:
+        raw_existing = []
+        raw_new = []
+        mode = None
+        for ln in lines:
+            m_ex = re.match(r"^existing\s+folders?\s*:\s*(.*)$", ln, re.I)
+            m_nw = re.match(r"^new\s+folder\s+suggestions?\s*:\s*(.*)$", ln, re.I)
+            if m_ex:
+                mode = "existing"
+                val = m_ex.group(1).strip()
+                if val and not _is_none_value(val):
+                    raw_existing.extend(_split_rec_entries(val))
+            elif m_nw:
+                mode = "new"
+                val = m_nw.group(1).strip()
+                if val and not _is_none_value(val):
+                    raw_new.extend(_split_rec_entries(val))
+            elif mode == "existing" and not _is_none_value(ln):
+                raw_existing.extend(_split_rec_entries(ln))
+            elif mode == "new" and not _is_none_value(ln):
+                raw_new.extend(_split_rec_entries(ln))
+
+        for cand in raw_existing:
+            if has_catalog:
+                hit = match_existing(cand)
+                if hit:
+                    add_existing(hit)
+                elif not raw_new and "->" in cand:
+                    # Demote hallucinated non-existent path out of existing.
+                    add_new(cand)
+            else:
+                add_existing({"key": "", "path": cand})
+
+        for cand in raw_new:
+            hit = match_existing(cand)
+            if hit:
+                add_existing(hit)
+            else:
+                add_new(cand)
+                break
+
+        return {
+            "existing": existing_out,
+            "suggested_new": new_out[:1],
+            "is_legacy": False,
+        }
+
+    # Legacy card fallback: classify each line against the real folder catalog.
+    for cand in _split_rec_entries(text):
+        hit = match_existing(cand)
+        if hit:
+            add_existing(hit)
+        elif not has_catalog:
+            add_existing({"key": "", "path": cand})
+        else:
+            add_new(cand)
+
+    return {
+        "existing": existing_out,
+        "suggested_new": new_out,
+        "is_legacy": True,
+    }
+
+
 def parse_research_card(raw_text):
     """Parse a raw Research Card / Abstract Card text into structured fields."""
     note = str(raw_text or "").strip()
@@ -37,6 +236,8 @@ def parse_research_card(raw_text):
         return None
     if "RESEARCH CARD" not in note.upper() and "AI LITERATURE SUMMARY" not in note.upper():
         return None
+    recommended_raw = extract_section(note, "Recommended Collection")
+    parsed_recs = parse_filing_recommendations(recommended_raw, existing_catalog=None)
     return {
         "evidence_level": "abstract" if "ABSTRACT-BASED RESEARCH CARD" in strip_html(note).upper() else "full_text",
         "paper_type": extract_section(note, "Paper Type"),
@@ -46,7 +247,9 @@ def parse_research_card(raw_text):
         "evidence": extract_section(note, "Evidence Strength"),
         "methodological_value": extract_section(note, "Methodological Value"),
         "novelty": extract_section(note, "Novelty"),
-        "recommended_collection": extract_section(note, "Recommended Collection"),
+        "recommended_collection": recommended_raw,
+        "existing_folder_recommendations": [x["path"] for x in parsed_recs["existing"]],
+        "new_folder_suggestions": list(parsed_recs["suggested_new"]),
         "citation_role": extract_section(note, "Citation Role"),
         "why_it_matters": extract_section(note, "Why It Matters"),
         "quick_meta": extract_section(note, "Quick Meta"),
