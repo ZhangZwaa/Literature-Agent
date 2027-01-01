@@ -358,3 +358,12 @@ async function deleteCurrentPaper(){
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
   }catch(e){alert('Could not delete paper: '+e.message)}
 }
+async function syncLocalMirror(){
+  msg.textContent='Syncing mirrored category tree...';
+  try{
+    let x=await api('/library/mirror/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    msg.textContent=x.message||'Mirror synced';
+  }catch(e){
+    msg.textContent='Mirror sync failed: '+e.message;
+  }
+}

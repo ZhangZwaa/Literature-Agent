@@ -55,5 +55,11 @@
   "inbox_retention_days": 14,
   "pdf_recovery": {
     "unpaywall_email": ""
+  },
+  "mirror": {
+    "enabled": true,
+    "directory": "mirrored_library",
+    "auto_sync": true,
+    "numeric_roots_only": false
   }
 }
