@@ -115,13 +115,27 @@ def _init_schema(c):
     ''')
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection that commits/rolls back and closes cleanly on context exit."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 def conn(db_path=None):
-    c = sqlite3.connect(_resolve_db_path(db_path), timeout=30)
-    c.row_factory = sqlite3.Row
-    c.execute('PRAGMA journal_mode=WAL')
-    c.execute('PRAGMA foreign_keys=ON')
-    _init_schema(c)
-    return c
+    c = sqlite3.connect(_resolve_db_path(db_path), timeout=30, factory=_ClosingConnection)
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('PRAGMA foreign_keys=ON')
+        _init_schema(c)
+        return c
+    except Exception:
+        c.close()
+        raise
 
 
 def upsert_paper(item_key, title='', doi='', abstract='', record_text='', analysis_version='2.0', db_path=None):

@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 
 DEFAULT = {
     "provider": "gemini",
-    "model": "gemini-3.6-flash",
+    "model": "gemini-4-hydrogen",
     "endpoint": "",
     "api_key_env": "GEMINI_API_KEY",
     "timeout_seconds": 90,

@@ -15,13 +15,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.0.0"
+SERVICE_VERSION = "2.1.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -46,6 +46,7 @@ PRIMARY_LLM_FILE = BASE_DIR / "user" / "llm.json"
 _cache_lock = threading.Lock()
 _cache_syncing = False
 from core.local_store import usage_summary, usage_history, clear_usage_history, upsert_paper
+from core.local_mirror import LocalMirror
 from core.local_library import (
     LocalLibrary,
     fetch_metadata_by_identifier,
@@ -76,7 +77,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -93,6 +94,34 @@ def _lib():
         if _local_library is None:
             _local_library = LocalLibrary(BASE_DIR, settings_reader=read_settings)
     return _local_library
+
+
+_local_mirror = None
+_local_mirror_lock = threading.Lock()
+
+
+def _mirror():
+    global _local_mirror
+    with _local_mirror_lock:
+        if _local_mirror is None:
+            _local_mirror = LocalMirror(BASE_DIR, _lib(), settings_reader=read_settings)
+    return _local_mirror
+
+
+def _sync_local_mirror_if_enabled(force=False):
+    """Best-effort sync of the local disk mirror tree; never fails the primary library write."""
+    try:
+        cfg = _mirror().get_config(read_settings())
+        if not force and (not cfg.get("enabled") or not cfg.get("auto_sync")):
+            return None
+        return _mirror().sync(read_settings(), force=force)
+    except Exception:
+        try:
+            with open(BASE_DIR / "agent.log", "a", encoding="utf-8") as f:
+                f.write("\nMIRROR SYNC ERROR\n" + traceback.format_exc() + "\n")
+        except Exception:
+            pass
+        return None
 _lock = threading.Lock()
 _state = {
     "running": False, "mode": None, "item_key": None,
@@ -271,10 +300,12 @@ def collection_tree_snapshot(agent=None):
     return _lib().build_cache_payload(read_settings()).get("tree", [])
 
 
-def _refresh_dashboard_snapshot():
+def _refresh_dashboard_snapshot(sync_mirror=True):
     """Rebuild and persist dashboard_cache.json snapshot directly from SQLite."""
     payload = _lib().build_cache_payload(read_settings())
     _write_dashboard_cache(payload)
+    if sync_mirror:
+        _sync_local_mirror_if_enabled(force=False)
     return payload
 
 
@@ -353,6 +384,31 @@ def cache_item_api(item_key):
     return jsonify(ok=True, **row)
 
 
+@app.get('/library/mirror/status')
+def library_mirror_status():
+    try:
+        return jsonify(ok=True, **_mirror().status(read_settings()))
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
+
+@app.post('/library/mirror/sync')
+def library_mirror_sync():
+    try:
+        res = _mirror().sync(read_settings(), force=True)
+        st = res.get('stats') or {}
+        msg = (
+            f"Mirror synced to {res.get('directory')}: "
+            f"{st.get('folders', 0)} folders, {st.get('papers_mirrored', 0)} papers "
+            f"({st.get('pdfs_hardlinked', 0)} linked, {st.get('pdfs_copied', 0)} copied, {st.get('pdfs_reused', 0)} reused)"
+        )
+        return jsonify(ok=True, message=msg, **res)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
+
 @app.get('/zotero/integration')
 def zotero_integration_get():
     try:
@@ -410,6 +466,16 @@ def set_settings():
             raw=str(auto.get('pdf_download_directory') or 'downloads').strip(); q=Path(raw).expanduser(); q=q if q.is_absolute() else BASE_DIR/q
             try: q.mkdir(parents=True,exist_ok=True); test=q/'.literature_agent_write_test'; test.write_text('ok',encoding='utf-8'); test.unlink()
             except Exception as exc: return jsonify(ok=False,error=f'PDF download directory is not writable: {exc}'),400
+        mirror_cfg=data.get('mirror') or {}
+        if 'directory' in mirror_cfg:
+            try:
+                mq=_mirror().resolve_mirror_dir(mirror_cfg.get('directory'))
+                mq.mkdir(parents=True,exist_ok=True)
+                test=mq/'.literature_agent_write_test'; test.write_text('ok',encoding='utf-8'); test.unlink()
+            except ValueError as exc:
+                return jsonify(ok=False,error=str(exc)),400
+            except Exception as exc:
+                return jsonify(ok=False,error=f'Mirror directory is not writable: {exc}'),400
         return jsonify(ok=True, **write_settings(data))
     except Exception as exc:
         return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
@@ -443,7 +509,7 @@ def system_select_folder():
         data=request.get_json(silent=True) or {}; initial=str(data.get('initial') or BASE_DIR)
         q=Path(initial).expanduser(); q=q if q.is_absolute() else BASE_DIR/q
         root=tk.Tk(); root.withdraw(); root.attributes('-topmost',True)
-        chosen=filedialog.askdirectory(initialdir=str(q if q.exists() else BASE_DIR),title='Choose PDF download directory'); root.destroy()
+        chosen=filedialog.askdirectory(initialdir=str(q if q.exists() else BASE_DIR),title=str(data.get('title') or 'Choose directory')); root.destroy()
         return jsonify(ok=True,path=chosen or '')
     except Exception as exc:return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
 
@@ -1183,6 +1249,18 @@ def local_llm_status():
     llm=LocalLLM(LOCAL_LLM_FILE)
     health=llm.health()
     return jsonify(ok=True, route_ok=True, service_version=SERVICE_VERSION, config=llm.public_config(), health=health)
+
+
+@app.route("/local-llm/models", methods=["GET", "POST"])
+def local_llm_models():
+    """Return available local models from Ollama (/api/tags) or an OpenAI-compatible endpoint."""
+    data = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+    endpoint = str(data.get("endpoint") or request.args.get("endpoint") or "").strip() or None
+    provider = str(data.get("provider") or request.args.get("provider") or "").strip() or None
+    llm = LocalLLM(LOCAL_LLM_FILE)
+    res = llm.list_models(endpoint=endpoint, provider=provider)
+    res["service_version"] = SERVICE_VERSION
+    return jsonify(res), 200
 
 @app.post("/watch/compile")
 def compile_watch_instructions():
@@ -2973,12 +3051,12 @@ def dashboard():
 def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
-        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_llm.py'
+        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'local_llm.py'
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/watch/compile'}
+    required_routes={'/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/watch/compile'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

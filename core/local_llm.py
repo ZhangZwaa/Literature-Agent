@@ -36,6 +36,30 @@ class LocalLLM:
                 return out
             return {'ok':True,'model':self.config.get('model',''),'note':'OpenAI-compatible endpoint is validated on first request'}
         except Exception as e:return {'ok':False,'model':self.config.get('model',''),'error':f'{type(e).__name__}: {e}'}
+    def list_models(self, endpoint=None, provider=None, timeout=10):
+        """Query available local model IDs from Ollama or an OpenAI-compatible endpoint."""
+        prov = str(provider if provider is not None else self.config.get('provider') or 'ollama').strip().lower()
+        ep = str(endpoint if endpoint is not None else self.config.get('endpoint') or 'http://127.0.0.1:11434').strip().rstrip('/')
+        if not ep:
+            return {'ok': False, 'provider': prov, 'endpoint': ep, 'models': [], 'error': 'Endpoint URL is required'}
+        try:
+            if prov == 'ollama':
+                req = urllib.request.Request(ep + '/api/tags', method='GET', headers={'Accept': 'application/json'})
+                with urllib.request.urlopen(req, timeout=max(3, int(timeout or 10))) as r:
+                    data = json.loads(r.read().decode('utf-8', 'replace'))
+                names = sorted({str(m.get('name') or '').strip() for m in (data.get('models') or []) if str(m.get('name') or '').strip()})
+                return {'ok': True, 'provider': prov, 'endpoint': ep, 'models': names, 'error': ''}
+            if prov == 'openai_compatible':
+                url = ep + ('/models' if ep.endswith('/v1') else '/v1/models')
+                req = urllib.request.Request(url, method='GET', headers={'Accept': 'application/json'})
+                with urllib.request.urlopen(req, timeout=max(3, int(timeout or 10))) as r:
+                    data = json.loads(r.read().decode('utf-8', 'replace'))
+                names = sorted({str(m.get('id') or '').strip() for m in (data.get('data') or []) if str(m.get('id') or '').strip()})
+                return {'ok': True, 'provider': prov, 'endpoint': ep, 'models': names, 'error': ''}
+            return {'ok': False, 'provider': prov, 'endpoint': ep, 'models': [], 'error': f'Unsupported provider: {prov}'}
+        except Exception as e:
+            return {'ok': False, 'provider': prov, 'endpoint': ep, 'models': [], 'error': f'{type(e).__name__}: {e}'}
+
     def _request(self,path,payload=None,method='POST'):
         url=self.config['endpoint']+path; data=None if payload is None else json.dumps(payload).encode('utf-8'); req=urllib.request.Request(url,data=data,method=method,headers={'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=self.config['timeout_seconds']) as r:return json.loads(r.read().decode('utf-8'))
