@@ -1,0 +1,46 @@
+{
+  "abstract": "",
+  "all_locations": [
+    "02_Methods -> Data_Curation"
+  ],
+  "arxiv_id": "2611.28003",
+  "authors": [
+    {
+      "creator_type": "author",
+      "first": "Justin",
+      "last": "Kay",
+      "name": "Justin Kay"
+    },
+    {
+      "creator_type": "author",
+      "first": "Shir",
+      "last": "Bar",
+      "name": "Shir Bar"
+    },
+    {
+      "creator_type": "author",
+      "first": "Sara",
+      "last": "Beery",
+      "name": "Sara Beery"
+    }
+  ],
+  "card_evidence_level": "full_text",
+  "date_added": "2026-12-31T06:39:33+00:00",
+  "doi": "",
+  "has_pdf": true,
+  "has_research_card": true,
+  "item_key": "L_21FA1BFB",
+  "journal": "",
+  "paper_id": "arxiv:2611.28003",
+  "pdf_filename": "2611.28003v1.pdf",
+  "pmid": "",
+  "primary_location": "02_Methods -> Data_Curation",
+  "published": "",
+  "source_origin": "pdf_upload",
+  "tags": [],
+  "title": "Scrub Data: A Framework for Reproducible Data Curation with AI Coding Agents",
+  "updated_at": "",
+  "url": "https://arxiv.org/abs/2611.28003",
+  "user_notes": "",
+  "year": ""
+}

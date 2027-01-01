@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "updated_at": "2027-01-01T05:07:19+00:00",
+  "managed_files": [
+    "02_Methods/Data_Curation/0000_Scrub Data_ A Framework for Reproducible Data Curation with AI Co__L_21FA1BFB/metadata.json",
+    "02_Methods/Data_Curation/0000_Scrub Data_ A Framework for Reproducible Data Curation with AI Co__L_21FA1BFB/paper.pdf",
+    "02_Methods/Data_Curation/0000_Scrub Data_ A Framework for Reproducible Data Curation with AI Co__L_21FA1BFB/research_card.md"
+  ],
+  "managed_dirs": [
+    "00_Inbox",
+    "01_Research",
+    "02_Methods",
+    "02_Methods/Data_Curation",
+    "02_Methods/Data_Curation/0000_Scrub Data_ A Framework for Reproducible Data Curation with AI Co__L_21FA1BFB",
+    "03_Review",
+    "04_Projects"
+  ],
+  "stats": {
+    "folders": 6,
+    "paper_folders": 1,
+    "papers_mirrored": 1,
+    "metadata_written": 1,
+    "cards_written": 0,
+    "pdfs_hardlinked": 0,
+    "pdfs_copied": 0,
+    "pdfs_reused": 1,
+    "pruned_files": 0,
+    "pruned_dirs": 0
+  }
+}
