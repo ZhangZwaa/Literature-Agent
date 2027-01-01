@@ -15,13 +15,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.1.0"
+SERVICE_VERSION = "2.2.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -34,10 +34,10 @@ PAPER_REGISTRY_FILE = BASE_DIR / "data" / "paper_registry.json"
 COMPARISONS_FILE = BASE_DIR / "data" / "comparisons.json"
 RELATED_RESULTS_FILE = BASE_DIR / "data" / "related_results.json"
 KNOWLEDGE_SESSIONS_FILE = BASE_DIR / "data" / "knowledge_sessions.json"
-DOWNLOAD_DIR = BASE_DIR / "downloads"
+DOWNLOAD_DIR = BASE_DIR / "data" / "pdfs"
 
 def _download_dir():
-    raw=str((read_settings().get('automation') or {}).get('pdf_download_directory','downloads')).strip() if 'read_settings' in globals() else 'downloads'
+    raw=str((read_settings().get('automation') or {}).get('pdf_download_directory','data/pdfs')).strip() if 'read_settings' in globals() else 'data/pdfs'
     q=Path(raw).expanduser()
     return q if q.is_absolute() else (BASE_DIR/q)
 PROMPTS_FILE = BASE_DIR / "user" / "prompts.json"
@@ -72,12 +72,12 @@ from sources.semantic_scholar import search as _semantic_scholar_search, cooldow
 from core.source_router import route_sources as _route_sources
 from core.pdf_resolver import safe_filename as _safe_filename, download_urls as pdf_download_urls, attach_local_pdf as pdf_attach_local, token_estimate as pdf_token_estimate, oa_candidates as pdf_oa_candidates, download_candidates as pdf_download_candidates
 from core.local_llm import LocalLLM, validate_watch_proposal
-from core.llm_provider import PrimaryLLM
+from core.llm_provider import PrimaryLLM, LLMRouter
 from core.prompt_service import read_all as role_prompts_read, write_all as role_prompts_write, restore as role_prompts_restore, ensure as role_prompts_ensure, combined as role_prompts_combined
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -94,6 +94,10 @@ def _lib():
         if _local_library is None:
             _local_library = LocalLibrary(BASE_DIR, settings_reader=read_settings)
     return _local_library
+
+
+def _llm_router():
+    return LLMRouter(PRIMARY_LLM_FILE, LOCAL_LLM_FILE, BASE_DIR)
 
 
 _local_mirror = None
@@ -409,6 +413,32 @@ def library_mirror_sync():
         return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
 
 
+@app.get('/library/backup/status')
+def library_backup_status():
+    try:
+        return jsonify(ok=True, **_lib().backup_status(read_settings()))
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
+
+@app.post('/library/backup/run')
+def library_backup_run():
+    data = request.get_json(silent=True) or {}
+    raw_dir = data.get('directory') if 'directory' in data else None
+    try:
+        res = _lib().backup_now(raw_dir=raw_dir, settings=read_settings())
+        msg = (
+            f"Backup complete: {res.get('pdf_count', 0)} PDF(s), "
+            f"{res.get('items_count', 0)} item(s), "
+            f"{res.get('cards_count', 0)} card(s) saved to {res.get('snapshot_dir')}"
+        )
+        return jsonify(ok=True, message=msg, **res)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc), error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
+
 @app.get('/zotero/integration')
 def zotero_integration_get():
     try:
@@ -463,7 +493,7 @@ def set_settings():
         data = request.get_json(silent=True) or {}
         auto=data.get('automation') or {}
         if 'pdf_download_directory' in auto:
-            raw=str(auto.get('pdf_download_directory') or 'downloads').strip(); q=Path(raw).expanduser(); q=q if q.is_absolute() else BASE_DIR/q
+            raw=str(auto.get('pdf_download_directory') or 'data/pdfs').strip(); q=Path(raw).expanduser(); q=q if q.is_absolute() else BASE_DIR/q
             try: q.mkdir(parents=True,exist_ok=True); test=q/'.literature_agent_write_test'; test.write_text('ok',encoding='utf-8'); test.unlink()
             except Exception as exc: return jsonify(ok=False,error=f'PDF download directory is not writable: {exc}'),400
         mirror_cfg=data.get('mirror') or {}
@@ -476,6 +506,20 @@ def set_settings():
                 return jsonify(ok=False,error=str(exc)),400
             except Exception as exc:
                 return jsonify(ok=False,error=f'Mirror directory is not writable: {exc}'),400
+        backup_cfg=data.get('backup') or {}
+        if isinstance(backup_cfg, dict) and 'directory' in backup_cfg:
+            raw_b=str(backup_cfg.get('directory') or '').strip()
+            if raw_b:
+                try:
+                    merged=_deep_merge(read_settings(), data)
+                    bq=_lib().resolve_backup_dir(raw_b, settings=merged)
+                    if bq is not None:
+                        bq.mkdir(parents=True,exist_ok=True)
+                        test=bq/'.literature_agent_write_test'; test.write_text('ok',encoding='utf-8'); test.unlink()
+                except ValueError as exc:
+                    return jsonify(ok=False,error=str(exc)),400
+                except Exception as exc:
+                    return jsonify(ok=False,error=f'Backup directory is not writable: {exc}'),400
         return jsonify(ok=True, **write_settings(data))
     except Exception as exc:
         return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
@@ -582,12 +626,11 @@ CURRENT TASK=%s
 USER REQUEST=%s
 Allowed editable fields: name, enabled, frequency, threshold, max_candidates, query, instructions, sources.
 CRITICAL: change ONLY fields explicitly requested. Preserve all other values exactly. Query is the database retrieval expression; Special instructions are post-retrieval screening preferences and MUST NOT silently rewrite Query unless the user explicitly asks to change the search/query/topic. Allowed frequency: daily, weekly, biweekly, monthly. threshold 0-100. sources: pubmed,europe_pmc,arxiv,openalex,crossref,semantic_scholar. Source-routing preferences may be written in instructions; preserve them as natural language instead of forcing every source to run. Query may use AND OR NOT, parentheses, quoted phrases, author:"name", title:"phrase", year:YYYY or year:YYYY-YYYY. Return the complete task JSON and nothing else.""" % (json.dumps(task,ensure_ascii=False),text)
-    llm=LocalLLM(LOCAL_LLM_FILE); provider='local'; model=llm.config.get('model','')
+    router=_llm_router()
     try:
-        if llm.config.get('enabled',False) and llm.config.get('use_for_watch_compile',True): raw=llm.generate_json(prompt)
-        else: raise RuntimeError('local disabled')
-    except Exception:
-        agent=load_agent(); raw=(agent.gemini.interactions.create(model=agent.MODEL,input=prompt).output_text or ''); provider='primary'; model=agent.MODEL
+        raw,provider,model=router.generate_light_json(prompt)
+    except RuntimeError as exc:
+        return jsonify(ok=False,message=str(exc),error=str(exc)),400
     proposed=json.loads(raw.strip().replace('```json','').replace('```','').strip()); out=dict(task)
     for k in ('name','enabled','frequency','threshold','max_candidates','query','instructions','sources'):
         if k in proposed: out[k]=proposed[k]
@@ -839,14 +882,22 @@ DETERMINISTIC IDENTIFIERS DETECTED BY CODE:
 CURRENT COMPILED PREVIEW:
 %s""" % (text, json.dumps(detected,ensure_ascii=False), json.dumps(search_spec,ensure_ascii=False))
     try:
-        llm=LocalLLM(LOCAL_LLM_FILE)
-        if not llm.config.get('enabled',False): raise RuntimeError('Local LLM is disabled')
-        try:
-            obj, local_calls=_local_json_with_one_repair(llm,prompt)
-        except TimeoutError:
-            # One bounded retry handles transient local-model stalls; failure still falls back safely.
-            obj, local_calls=_local_json_with_one_repair(llm,prompt)
-            local_calls += 1
+        router=_llm_router()
+        if router.is_local_configured():
+            llm=router.local
+            try:
+                obj, local_calls=_local_json_with_one_repair(llm,prompt)
+            except TimeoutError:
+                # One bounded retry handles transient local-model stalls; failure still falls back safely.
+                obj, local_calls=_local_json_with_one_repair(llm,prompt)
+                local_calls += 1
+            planner_provider='local'; planner_model=str(llm.config.get('model') or ''); planner_llm_calls=0
+        elif router.is_online_configured():
+            raw=router.primary.generate(prompt)
+            obj=_extract_json_object(raw)
+            planner_provider='primary'; planner_model=router.primary.model; local_calls=0; planner_llm_calls=1
+        else:
+            raise RuntimeError(LLMRouter.EMPTY_MODELS_ERROR)
         rows=obj.get('items') if isinstance(obj,dict) else None
         if not isinstance(rows,list): raise ValueError('planner output has no items array')
         allowed_modes={'ENTITY_PUBLICATIONS','TOPIC_DISCOVERY','PROJECT_PUBLICATIONS','EXACT_PAPER','MIXED'}
@@ -879,7 +930,7 @@ CURRENT COMPILED PREVIEW:
             item={'label':str(x.get('label') or x.get('type') or 'Signal')[:80],'value':str(x.get('value') or '')[:240],'source_text':str(x.get('source_text') or '')[:240],'modifies':str(x.get('modifies') or scope).upper() if str(x.get('modifies') or scope).upper() in allowed_scopes else scope,'type':str(x.get('type') or 'other')[:40],'role':role,'importance':score,'constraint':constraint,'required':constraint=='HARD','scope':scope,'certainty':certainty,'reason':str(x.get('reason') or '')[:360],'alternatives':alts}
             clean.append(_apply_uncertainty_guard(text,item))
         output=obj.get('output') if isinstance(obj.get('output'),dict) else {}
-        result={'ok':True,'mode':mode,'mode_confidence':conf,'mode_reason':str(obj.get('mode_reason') or '')[:500],'verification_policy':str(obj.get('verification_policy') or 'BALANCED').upper(),'strategy':str(obj.get('strategy') or '')[:700],'items':clean,'output':output,'target_type':str(obj.get('target_type') or 'mixed'),'target_description':str(obj.get('target_description') or ''),'source_routing':(obj.get('source_routing') if isinstance(obj.get('source_routing'),dict) else {}),'provider':'local','model':llm.config.get('model',''),'llm_calls':0,'local_llm_calls':local_calls,'cache_hit':False}
+        result={'ok':True,'mode':mode,'mode_confidence':conf,'mode_reason':str(obj.get('mode_reason') or '')[:500],'verification_policy':str(obj.get('verification_policy') or 'BALANCED').upper(),'strategy':str(obj.get('strategy') or '')[:700],'items':clean,'output':output,'target_type':str(obj.get('target_type') or 'mixed'),'target_description':str(obj.get('target_description') or ''),'source_routing':(obj.get('source_routing') if isinstance(obj.get('source_routing'),dict) else {}),'provider':planner_provider,'model':planner_model,'llm_calls':planner_llm_calls,'local_llm_calls':local_calls,'cache_hit':False}
         result=_canonicalize_semantic_plan(text,result)
         db=_read_search_plan_cache(); db[cache_key]=result
         if len(db)>200:
@@ -1198,6 +1249,31 @@ def clear_search_conditions():
     prof=read_profile(); prof['watch_instructions']=''; write_profile(prof)
     return jsonify(ok=True,message='Search conditions cleared')
 
+@app.get("/models/settings")
+def models_settings_get():
+    try:
+        return jsonify(ok=True, **_llm_router().public_state())
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 500
+
+@app.post("/models/settings")
+def models_settings_set():
+    data = request.get_json(silent=True) or {}
+    try:
+        router = _llm_router()
+        state = router.save_models(data.get("online") or {}, data.get("local") or {})
+        mode = state.get("routing_mode")
+        mode_label = {
+            "hybrid": "Hybrid routing (Online heavy + Local light)",
+            "online_only": "Online-only routing (all tasks use Online LLM)",
+            "local_only": "Local-only routing (all tasks use Local LLM)",
+        }.get(mode, mode)
+        return jsonify(ok=True, **state, message=f"Models saved. {mode_label}.")
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc), error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
+
 @app.get("/llm/settings")
 def primary_llm_settings_get():
     llm=PrimaryLLM(PRIMARY_LLM_FILE,BASE_DIR)
@@ -1206,9 +1282,20 @@ def primary_llm_settings_get():
 @app.post("/llm/settings")
 def primary_llm_settings_set():
     try:
-        llm=PrimaryLLM(PRIMARY_LLM_FILE,BASE_DIR); cfg=llm.save_config(request.get_json(silent=True) or {})
-        return jsonify(ok=True,**cfg,status=llm.health(False),message="Primary LLM settings saved. Restart the server before running analyses.")
-    except Exception as exc:return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),400
+        data = request.get_json(silent=True) or {}
+        router = _llm_router()
+        next_online_model = str(data.get("model", router.primary.config.get("model", "")) or "").strip()
+        LLMRouter.validate_models(
+            next_online_model,
+            bool(router.local.config.get("enabled")),
+            router.local.config.get("model"),
+        )
+        cfg = router.primary.save_config(data, allow_empty_model=True)
+        return jsonify(ok=True, **cfg, status=router.primary.health(False), routing_mode=router.routing_mode(), message="Online LLM settings saved.")
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc), error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
 
 @app.post("/llm/test")
 def primary_llm_test():
@@ -1223,11 +1310,25 @@ def local_llm_settings_get():
 @app.post("/local-llm/settings")
 def local_llm_settings_set():
     try:
-        llm=LocalLLM(LOCAL_LLM_FILE)
-        cfg=llm.save_config(request.get_json(silent=True) or {})
-        payload={'ok':True, **llm.public_config(), 'status':llm.health()}; return jsonify(payload)
+        data = request.get_json(silent=True) or {}
+        router = _llm_router()
+        next_local_model = str(data.get("model", router.local.config.get("model", "")) or "").strip()
+        next_enabled = False if not next_local_model else bool(data.get("enabled", True))
+        LLMRouter.validate_models(
+            router.primary.config.get("model"),
+            next_enabled,
+            next_local_model,
+        )
+        data = dict(data)
+        data["model"] = next_local_model
+        data["enabled"] = next_enabled
+        router.local.save_config(data)
+        payload={'ok':True, **router.local.public_config(), 'status':router.local.health(), 'routing_mode':router.routing_mode()}
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc), error=str(exc)), 400
     except Exception as exc:
-        return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),400
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
 
 @app.post("/local-llm/test")
 def local_llm_test():
@@ -1300,25 +1401,34 @@ CURRENT={json.dumps(base,ensure_ascii=False)}
 PROFILE={json.dumps(profile,ensure_ascii=False)}
 USER INSTRUCTIONS={text}"""
 
-    # Low-risk parser task: local LLM first. Scientific screening uses the configured Primary LLM.
-    llm=LocalLLM(LOCAL_LLM_FILE)
-    local_error=''
-    if llm.config.get('enabled',False) and llm.config.get('use_for_watch_compile',True):
+    # Low-risk parser task: local LLM first when configured; otherwise use Online LLM.
+    router = _llm_router()
+    local_error = ''
+    if router.is_local_configured() and router.local.config.get('use_for_watch_compile', True):
         try:
-            raw=llm.generate_json(prompt)
-            proposed=json.loads(raw)
-            proposed=validate_watch_proposal(proposed,current,profile)
-            return jsonify(ok=True,proposed=proposed,provider='local',model=llm.config.get('model',''),fallback=False,gemini_calls=0)
+            raw = router.local.generate_json(prompt)
+            proposed = json.loads(raw)
+            proposed = validate_watch_proposal(proposed, current, profile)
+            return jsonify(ok=True, proposed=proposed, provider='local', model=router.local.config.get('model', ''), fallback=False, gemini_calls=0)
         except Exception as exc:
-            local_error=f"{type(exc).__name__}: {exc}"
-            if not llm.config.get('fallback_to_primary',True):
-                return jsonify(ok=False,message='Local LLM validation failed',error=local_error,provider='local'),422
+            local_error = f"{type(exc).__name__}: {exc}"
+            if not router.local.config.get('fallback_to_primary', True) or not router.is_online_configured():
+                return jsonify(ok=False, message='Local LLM validation failed', error=local_error, provider='local'), 422
 
-    agent=load_agent()
-    inter=agent.gemini.interactions.create(model=agent.MODEL,input=prompt)
-    raw=(inter.output_text or '').strip().replace('```json','').replace('```','').strip()
-    proposed=validate_watch_proposal(json.loads(raw),current,profile)
-    return jsonify(ok=True,proposed=proposed,provider='primary',model=agent.MODEL,fallback=bool(local_error),local_error=local_error,gemini_calls=1)
+    if router.is_online_configured():
+        raw = (router.primary.generate(prompt) or '').strip().replace('```json', '').replace('```', '').strip()
+        proposed = validate_watch_proposal(json.loads(raw), current, profile)
+        return jsonify(ok=True, proposed=proposed, provider='primary', model=router.primary.model, fallback=bool(local_error), local_error=local_error, gemini_calls=1)
+
+    if router.is_local_configured():
+        try:
+            raw = router.local.generate_json(prompt)
+            proposed = validate_watch_proposal(json.loads(raw), current, profile)
+            return jsonify(ok=True, proposed=proposed, provider='local', model=router.local.config.get('model', ''), fallback=False, gemini_calls=0)
+        except Exception as exc:
+            return jsonify(ok=False, message='Local LLM validation failed', error=f"{type(exc).__name__}: {exc}", provider='local'), 422
+
+    return jsonify(ok=False, message=LLMRouter.EMPTY_MODELS_ERROR, error=LLMRouter.EMPTY_MODELS_ERROR), 400
 
 @app.post("/watch/apply")
 def apply_watch_proposal():
@@ -1725,8 +1835,9 @@ def status():
     # Dashboard health check must be local-only. Never import the agent or call Zotero here.
     with _lock:
         s = dict(_state)
-    llm=PrimaryLLM(PRIMARY_LLM_FILE,BASE_DIR)
-    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=llm.model, provider=llm.provider, roots=[], output_language=read_settings()["output_language"], **s)
+    router = _llm_router()
+    heavy = router.active_heavy_info()
+    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=heavy["model"], provider=heavy["provider"], routing_mode=router.routing_mode(), roots=[], output_language=read_settings()["output_language"], **s)
 
 @app.get("/library")
 def library():
@@ -3056,7 +3167,7 @@ def _startup_self_check():
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/watch/compile'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/watch/compile'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

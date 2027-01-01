@@ -18,6 +18,10 @@ class LocalLLM:
         x=dict(self.config); x.update({k:data[k] for k in DEFAULT if k in data})
         if x['provider'] not in ('ollama','openai_compatible'): raise ValueError('provider must be ollama or openai_compatible')
         x['endpoint']=str(x.get('endpoint') or '').rstrip('/'); x['model']=str(x.get('model') or '').strip(); x['timeout_seconds']=max(5,min(180,int(x.get('timeout_seconds') or 45)))
+        if not x['model']:
+            x['enabled']=False
+        elif 'enabled' not in data:
+            x['enabled']=True
         self.path.parent.mkdir(parents=True,exist_ok=True); self.path.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8'); self.config=x; return x
     def health(self, ignore_enabled=False, probe_generate=False):
         if not ignore_enabled and not self.config.get('enabled'):
@@ -60,9 +64,15 @@ class LocalLLM:
         except Exception as e:
             return {'ok': False, 'provider': prov, 'endpoint': ep, 'models': [], 'error': f'{type(e).__name__}: {e}'}
 
-    def _request(self,path,payload=None,method='POST'):
+    def _request(self,path,payload=None,method='POST',timeout=None):
         url=self.config['endpoint']+path; data=None if payload is None else json.dumps(payload).encode('utf-8'); req=urllib.request.Request(url,data=data,method=method,headers={'Content-Type':'application/json'})
-        with urllib.request.urlopen(req,timeout=self.config['timeout_seconds']) as r:return json.loads(r.read().decode('utf-8'))
+        with urllib.request.urlopen(req,timeout=timeout or self.config['timeout_seconds']) as r:return json.loads(r.read().decode('utf-8'))
+    def generate_text(self,prompt,timeout=None):
+        model=self.config.get('model','')
+        if not model: raise ValueError('Local model is not configured')
+        if self.config['provider']=='ollama':
+            x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False},timeout=timeout); return str(x.get('response') or '').strip()
+        x=self._request('/v1/chat/completions',{'model':model,'messages':[{'role':'user','content':prompt}]},timeout=timeout); return str(x['choices'][0]['message']['content']).strip()
     def generate_json(self,prompt):
         model=self.config.get('model','')
         if not model: raise ValueError('Local model is not configured')

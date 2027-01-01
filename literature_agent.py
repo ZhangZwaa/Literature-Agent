@@ -12,7 +12,7 @@ except ImportError:
     pymupdf = None
 
 from dotenv import load_dotenv
-from core.llm_provider import PrimaryLLM
+from core.llm_provider import LLMRouter
 from core.local_library import LocalLibrary
 from core.local_store import upsert_paper
 from core.prompt_service import combined as role_prompt_text
@@ -54,10 +54,11 @@ load_dotenv(BASE_DIR / ".env")
 
 library = LocalLibrary(BASE_DIR)
 
-primary_llm = PrimaryLLM(BASE_DIR / "user" / "llm.json", BASE_DIR)
-MODEL = primary_llm.model
-# Backward-compatible name for existing server modules; this is no longer Gemini-specific.
-gemini = primary_llm
+llm_router = LLMRouter(BASE_DIR / "user" / "llm.json", BASE_DIR / "user" / "local_llm.json", BASE_DIR)
+primary_llm = llm_router.primary
+MODEL = llm_router.active_heavy_info()["model"] or primary_llm.model
+# Backward-compatible name for existing server modules; routes via LLMRouter.
+gemini = llm_router
 
 
 # ============================================================

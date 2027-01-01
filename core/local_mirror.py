@@ -15,7 +15,7 @@ DEFAULT_MIRROR_CONFIG = {
     "enabled": True,
     "directory": "mirrored_library",
     "auto_sync": True,
-    "numeric_roots_only": False,
+    "numeric_roots_only": True,
 }
 _RESERVED_WIN_NAMES = {
     "CON",
@@ -156,6 +156,9 @@ class LocalMirror:
             forbidden = (self.base_dir / sub).resolve()
             if resolved == forbidden:
                 raise ValueError(f"Mirror directory cannot be the reserved project directory: {sub}")
+        data_root = (self.base_dir / "data").resolve()
+        if resolved.is_relative_to(data_root):
+            raise ValueError("Mirror directory cannot be inside the internal data directory.")
         return resolved
 
     def _read_manifest(self, mirror_dir):
