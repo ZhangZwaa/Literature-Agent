@@ -226,13 +226,14 @@ function resolveRecommendationRoot(path){
   return path;
 }
 function showRecommendation(recData,rawFallback=''){
+  const isSubfolder=p=>String(p||'').split(' -> ').map(s=>s.trim()).filter(Boolean).length>=2;
   let existing=[],suggestedNew=[];
   if(recData&&typeof recData==='object'&&(Array.isArray(recData.existing)||Array.isArray(recData.suggested_new))){
-    existing=recData.existing||[];
-    suggestedNew=recData.suggested_new||[];
+    existing=(recData.existing||[]).filter(ex=>ex&&isSubfolder(ex.path));
+    suggestedNew=(recData.suggested_new||[]).filter(isSubfolder);
   }else{
     let raw=typeof recData==='string'?recData:rawFallback;
-    let paths=recommendationPaths(raw).map(resolveRecommendationRoot);
+    let paths=recommendationPaths(raw).map(resolveRecommendationRoot).filter(isSubfolder);
     for(const p of paths){
       let ex=collectionRows.find(x=>x.path.toLowerCase()===p.toLowerCase());
       if(ex)existing.push({key:ex.key,path:ex.path});
@@ -243,15 +244,16 @@ function showRecommendation(recData,rawFallback=''){
   recommend.classList.remove('hidden');
   window._recNewPaths=suggestedNew.slice();
   let html='<b>★ AI Filing Recommendations</b>';
-  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Folder</div>';
+  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Subfolder</div>';
   if(existing.length){
     html+=existing.map(ex=>`<div style="margin-top:5px"><span class="recBadgeExisting">Existing</span>${esc(ex.path)} <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`).join('');
   }else{
-    html+='<div class="muted" style="margin-top:3px">No closely matching existing folder.</div>';
+    html+='<div class="muted" style="margin-top:3px">No closely matching existing subfolder.</div>';
   }
   html+='</div>';
   if(suggestedNew.length){
-    html+='<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">Optional New Suggestion</div>';
+    let newLabel=existing.length?'Optional New Suggestion':'Suggested New Subfolder';
+    html+=`<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">${newLabel}</div>`;
     html+=suggestedNew.map((p,i)=>`<div style="margin-top:5px"><span class="recBadgeNew">New</span>${esc(p)} <button class="smallbtn" onclick="createRecByIndex(${i})">Create &amp; select</button></div>`).join('');
     html+='</div>';
   }
