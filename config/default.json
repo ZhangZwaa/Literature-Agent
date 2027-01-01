@@ -56,10 +56,19 @@
   "pdf_recovery": {
     "unpaywall_email": ""
   },
+  "automation": {
+    "pdf_download_directory": "data/pdfs",
+    "auto_download_pdf": true,
+    "auto_summary_after_accept": true,
+    "long_paper_percentile": 80
+  },
+  "backup": {
+    "directory": ""
+  },
   "mirror": {
     "enabled": true,
     "directory": "mirrored_library",
     "auto_sync": true,
-    "numeric_roots_only": false
+    "numeric_roots_only": true
   }
 }

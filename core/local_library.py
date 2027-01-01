@@ -5,6 +5,7 @@ import html
 import json
 import re
 import shutil
+import sqlite3
 import urllib.parse
 import urllib.request
 import uuid
@@ -1247,7 +1248,7 @@ class LocalLibrary:
 
     def get_pdf_storage_dir(self, settings=None):
         cfg = self._read_settings(settings)
-        raw = str((cfg.get("automation") or {}).get("pdf_download_directory") or "downloads").strip()
+        raw = str((cfg.get("automation") or {}).get("pdf_download_directory") or "data/pdfs").strip()
         p = Path(raw).expanduser()
         target = p if p.is_absolute() else (self.base_dir / p)
         target.mkdir(parents=True, exist_ok=True)
@@ -1410,6 +1411,213 @@ class LocalLibrary:
     def delete_research_card(self, item_key):
         with self._conn() as c:
             c.execute("DELETE FROM research_cards WHERE item_key=?", (str(item_key or ""),))
+
+    # ------------------------------------------------------------------
+    # Optional Backup Directory
+    # ------------------------------------------------------------------
+
+    def get_backup_dir(self, settings=None):
+        cfg = self._read_settings(settings)
+        return str((cfg.get("backup") or {}).get("directory") or "").strip()
+
+    def resolve_backup_dir(self, raw_dir=None, settings=None):
+        """Return resolved backup directory Path, or None when disabled (empty)."""
+        raw = str(raw_dir if raw_dir is not None else self.get_backup_dir(settings)).strip()
+        if not raw:
+            return None
+        base_resolved = self.base_dir.resolve()
+        candidate = Path(raw).expanduser()
+        resolved = (candidate if candidate.is_absolute() else (base_resolved / candidate)).resolve()
+
+        if resolved == base_resolved:
+            raise ValueError("Backup directory cannot be the project root itself.")
+        if resolved == resolved.parent:
+            raise ValueError("Backup directory cannot be a filesystem root.")
+        for sub in ("data", "downloads", "core", "web", "scripts", "sources", "config", "user"):
+            if resolved == (base_resolved / sub).resolve():
+                raise ValueError(f"Backup directory cannot be the reserved project directory: {sub}")
+        data_root = (base_resolved / "data").resolve()
+        if resolved.is_relative_to(data_root):
+            raise ValueError("Backup directory cannot be inside the internal data directory.")
+
+        cfg = self._read_settings(settings)
+        mirror_raw = str(((cfg.get("mirror") or {}).get("directory") or "mirrored_library")).strip()
+        if mirror_raw:
+            m_cand = Path(mirror_raw).expanduser()
+            mirror_resolved = (m_cand if m_cand.is_absolute() else (base_resolved / m_cand)).resolve()
+            if resolved == mirror_resolved or resolved.is_relative_to(mirror_resolved):
+                raise ValueError("Backup directory cannot be inside the mirrored library directory.")
+        return resolved
+
+    def backup_status(self, settings=None):
+        raw_dir = self.get_backup_dir(settings)
+        abs_path = ""
+        error = ""
+        if raw_dir:
+            try:
+                resolved = self.resolve_backup_dir(raw_dir, settings=settings)
+                abs_path = str(resolved) if resolved else ""
+            except Exception as exc:
+                error = str(exc)
+        last_backup = None
+        try:
+            with self._conn() as c:
+                row = c.execute("SELECT value FROM kv WHERE key='last_backup_json'").fetchone()
+            if row and row["value"]:
+                parsed = json.loads(row["value"])
+                if isinstance(parsed, dict):
+                    last_backup = parsed
+        except Exception:
+            last_backup = None
+        return {
+            "configured": bool(raw_dir),
+            "directory": raw_dir,
+            "abs_path": abs_path,
+            "last_backup": last_backup,
+            "error": error,
+        }
+
+    def backup_now(self, raw_dir=None, settings=None):
+        """Create a consistent SQLite backup plus PDFs and notes/cards JSON."""
+        dest_dir = self.resolve_backup_dir(raw_dir, settings=settings)
+        if dest_dir is None:
+            raise ValueError("Backup directory is not configured.")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        snapshot_dir = dest_dir / f"backup_{stamp}"
+        if snapshot_dir.exists():
+            snapshot_dir = dest_dir / f"backup_{stamp}_{uuid.uuid4().hex[:4]}"
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Safe SQLite online backup (consistent even under WAL mode).
+        db_backup_path = snapshot_dir / "literature.db"
+        dst = sqlite3.connect(str(db_backup_path))
+        try:
+            with self._conn() as src:
+                src.backup(dst)
+        finally:
+            dst.close()
+
+        # 2. Collect metadata, notes, research cards, and attachment paths.
+        with self._conn() as c:
+            item_rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT item_key, title, doi, year, user_notes FROM items ORDER BY lower(title) ASC"
+                ).fetchall()
+            ]
+            card_rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT item_key, evidence_level, card_json, raw_text, model, updated_at FROM research_cards"
+                ).fetchall()
+            ]
+            att_rows = [
+                dict(r) for r in c.execute("SELECT file_path, filename FROM attachments").fetchall()
+            ]
+
+        # 3. Copy PDFs (referenced attachments + files in canonical PDF vault).
+        pdfs_dir = snapshot_dir / "pdfs"
+        pdfs_dir.mkdir(parents=True, exist_ok=True)
+        candidates = []
+        for a in att_rows:
+            p = self._resolve_attachment_path(a.get("file_path") or "")
+            if p.is_file():
+                candidates.append(p)
+        try:
+            vault = self.get_pdf_storage_dir(settings)
+            if vault.is_dir():
+                for p in sorted(vault.iterdir()):
+                    if p.is_file() and p.suffix.lower() == ".pdf":
+                        candidates.append(p)
+        except Exception:
+            pass
+
+        seen_src = set()
+        used_names = set()
+        pdf_count = 0
+        pdf_bytes = 0
+        for src_path in candidates:
+            try:
+                key = str(src_path.resolve())
+            except OSError:
+                continue
+            if key in seen_src:
+                continue
+            seen_src.add(key)
+            name = src_path.name
+            if name.lower() in used_names:
+                name = f"{_sha256_file(src_path)[:8]}_{name}"
+            used_names.add(name.lower())
+            target = pdfs_dir / name
+            shutil.copy2(src_path, target)
+            pdf_count += 1
+            try:
+                pdf_bytes += target.stat().st_size
+            except OSError:
+                pass
+
+        # 4. Export user notes and research cards in readable JSON.
+        cards_by_key = {}
+        for r in card_rows:
+            try:
+                parsed = json.loads(r.get("card_json") or "{}")
+            except Exception:
+                parsed = {}
+            cards_by_key[r["item_key"]] = {
+                "evidence_level": r.get("evidence_level") or "",
+                "card": parsed,
+                "raw_text": r.get("raw_text") or "",
+                "model": r.get("model") or "",
+                "updated_at": r.get("updated_at") or "",
+            }
+        notes_and_cards = []
+        notes_count = 0
+        for it in item_rows:
+            note = str(it.get("user_notes") or "")
+            if note.strip():
+                notes_count += 1
+            card = cards_by_key.get(it["item_key"])
+            if note.strip() or card:
+                notes_and_cards.append({
+                    "item_key": it["item_key"],
+                    "title": it.get("title") or "",
+                    "doi": it.get("doi") or "",
+                    "year": it.get("year") or "",
+                    "user_notes": note,
+                    "research_card": card,
+                })
+        (snapshot_dir / "notes_and_cards.json").write_text(
+            json.dumps(notes_and_cards, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        # 5. Write manifest and persist last backup metadata.
+        now = _now_iso()
+        db_bytes = db_backup_path.stat().st_size if db_backup_path.is_file() else 0
+        summary = {
+            "version": 1,
+            "created_at": now,
+            "directory": str(raw_dir if raw_dir is not None else self.get_backup_dir(settings)).strip(),
+            "abs_path": str(dest_dir),
+            "snapshot_dir": str(snapshot_dir),
+            "db_file": "literature.db",
+            "db_bytes": db_bytes,
+            "pdf_count": pdf_count,
+            "pdf_bytes": pdf_bytes,
+            "items_count": len(item_rows),
+            "notes_count": notes_count,
+            "cards_count": len(card_rows),
+        }
+        (snapshot_dir / "backup_manifest.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO kv(key, value) VALUES('last_backup_json', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(summary, ensure_ascii=False),),
+            )
+        return summary
 
     # ------------------------------------------------------------------
     # Dashboard /cache Compatibility Snapshot

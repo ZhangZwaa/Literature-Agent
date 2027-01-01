@@ -15,7 +15,7 @@ DEFAULT_MIRROR_CONFIG = {
     "enabled": True,
     "directory": "mirrored_library",
     "auto_sync": True,
-    "numeric_roots_only": False,
+    "numeric_roots_only": True,
 }
 _RESERVED_WIN_NAMES = {
     "CON",
@@ -25,7 +25,7 @@ _RESERVED_WIN_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
-_FORBIDDEN_SUBDIRS = ("data", "downloads", "core", "web", "scripts", "sources", "config", "user", "zotero-plugin")
+_FORBIDDEN_SUBDIRS = ("data", "downloads", "core", "web", "scripts", "sources", "config", "user")
 
 
 def _now_iso():
@@ -156,6 +156,9 @@ class LocalMirror:
             forbidden = (self.base_dir / sub).resolve()
             if resolved == forbidden:
                 raise ValueError(f"Mirror directory cannot be the reserved project directory: {sub}")
+        data_root = (self.base_dir / "data").resolve()
+        if resolved.is_relative_to(data_root):
+            raise ValueError("Mirror directory cannot be inside the internal data directory.")
         return resolved
 
     def _read_manifest(self, mirror_dir):
@@ -274,6 +277,7 @@ class LocalMirror:
                 "papers_mirrored": 0,
                 "metadata_written": 0,
                 "cards_written": 0,
+                "notes_written": 0,
                 "pdfs_hardlinked": 0,
                 "pdfs_copied": 0,
                 "pdfs_reused": 0,
@@ -353,6 +357,12 @@ class LocalMirror:
                     "source_origin": item.get("source_origin", ""),
                     "user_notes": item.get("user_notes", ""),
                 }
+                user_notes_text = str(item.get("user_notes") or "").strip()
+                notes_bytes = (
+                    f"# Notes: {item.get('title') or 'Untitled'}\n\n{user_notes_text}\n".encode("utf-8")
+                    if user_notes_text
+                    else None
+                )
                 meta_bytes = (json.dumps(meta_obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
                 paper_dir_name = _paper_folder_name(item)
 
@@ -378,6 +388,19 @@ class LocalMirror:
                     elif card_path.is_file():
                         try:
                             card_path.unlink()
+                            stats["pruned_files"] += 1
+                        except OSError:
+                            pass
+
+                    # notes.md (user notes)
+                    notes_path = paper_dir / "notes.md"
+                    if notes_bytes is not None:
+                        if _write_if_changed(notes_path, notes_bytes):
+                            stats["notes_written"] += 1
+                        expected_files.add(notes_path.relative_to(mirror_dir).as_posix())
+                    elif notes_path.is_file():
+                        try:
+                            notes_path.unlink()
                             stats["pruned_files"] += 1
                         except OSError:
                             pass
