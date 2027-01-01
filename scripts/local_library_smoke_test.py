@@ -695,6 +695,47 @@ def run():
             assert rec_legacy["existing"] == [{"key": sub_research["key"], "path": "01_Research -> Transformers"}]
             assert rec_legacy["suggested_new"] == ["02_Methods -> Brand New Method"]
 
+            # 19b. Research Card [Keywords] top-placement parser & mirror ordering tests.
+            from core.research_card import parse_research_card
+            from core.local_mirror import _format_card_markdown
+
+            new_order_raw = (
+                "RESEARCH CARD\n\n"
+                "[Quick Meta]\nMethods | NLP | Evidence: High\nTransformer\nCitation: Methods\n\n"
+                "[Keywords]\ntransformer, attention, agents\n\n"
+                "[Recommended Collection]\nExisting Folder: 01_Research -> Transformers\nNew Folder Suggestion: NONE\n\n"
+                "[Problem]\nSequence modeling bottleneck.\n\n"
+                "[Approach]\nSelf-attention layers.\n\n"
+                "[Results]\nImproved BLEU.\n\n"
+                "[Limitations]\n- Quadratic complexity.\n\n"
+                "[Reproducibility]\nCode: https://github.com/example/repo\n"
+            )
+            legacy_order_raw = (
+                "RESEARCH CARD\n\n"
+                "[Quick Meta]\nMethods | NLP | Evidence: High\nTransformer\nCitation: Methods\n\n"
+                "[Recommended Collection]\n01_Research -> Transformers\n\n"
+                "[Problem]\nSequence modeling bottleneck.\n\n"
+                "[Approach]\nSelf-attention layers.\n\n"
+                "[Results]\nImproved BLEU.\n\n"
+                "[Limitations]\n- Quadratic complexity.\n\n"
+                "[Reproducibility]\nCode: https://github.com/example/repo\n\n"
+                "[Keywords]\ntransformer, attention, agents\n"
+            )
+            parsed_new = parse_research_card(new_order_raw)
+            parsed_old = parse_research_card(legacy_order_raw)
+            assert parsed_new["keywords"] == "transformer, attention, agents"
+            assert parsed_old["keywords"] == "transformer, attention, agents"
+            assert parsed_new["problem"] == parsed_old["problem"] == "Sequence modeling bottleneck."
+            assert parsed_new["reproducibility"] == parsed_old["reproducibility"] == "Code: https://github.com/example/repo"
+            assert "Methods | NLP" in parsed_new["quick_meta"]
+
+            md_new = _format_card_markdown({"key": "K1", "title": "Test"}, new_order_raw)
+            md_old = _format_card_markdown({"key": "K1", "title": "Test"}, legacy_order_raw)
+            md_struct = _format_card_markdown({"key": "K1", "title": "Test", "card": parsed_new}, "")
+            assert md_new.index("[Keywords]") < md_new.index("[Problem]")
+            assert md_old.index("[Keywords]") < md_old.index("[Problem]")
+            assert md_struct.index("## Keywords") < md_struct.index("## Problem")
+
             # 20. Ollama num_ctx config persistence, clamping, and request payload forwarding.
             from core.local_llm import LocalLLM
 

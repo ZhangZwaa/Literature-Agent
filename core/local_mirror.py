@@ -55,6 +55,31 @@ def _paper_folder_name(item):
     return f"{year}_{title_slug}__{key}"
 
 
+def _reorder_keywords_top(raw_text):
+    """Move [Keywords] directly after [Quick Meta] when [Keywords] appears after [Problem]."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return text
+    qm_m = re.search(r"(\[Quick Meta\]\s*.*?)(?=\n\s*\[[^\]]+\]|\Z)", text, re.S | re.I)
+    kw_m = re.search(r"(\[Keywords\]\s*.*?)(?=\n\s*\[[^\]]+\]|\Z)", text, re.S | re.I)
+    pr_m = re.search(r"\[Problem\]", text, re.I)
+    if not (qm_m and kw_m and pr_m):
+        return text
+    if kw_m.start() < pr_m.start():
+        return text
+    kw_block = kw_m.group(1).strip()
+    # Remove [Keywords] from its original position first, then insert right after [Quick Meta].
+    without_kw = (text[: kw_m.start()].rstrip() + "\n\n" + text[kw_m.end() :].lstrip()).strip()
+    qm_after = re.search(r"(\[Quick Meta\]\s*.*?)(?=\n\s*\[[^\]]+\]|\Z)", without_kw, re.S | re.I)
+    if not qm_after:
+        return text
+    head = without_kw[: qm_after.end()].rstrip()
+    tail = without_kw[qm_after.end() :].lstrip()
+    if tail:
+        return f"{head}\n\n{kw_block}\n\n{tail}"
+    return f"{head}\n\n{kw_block}"
+
+
 def _format_card_markdown(item, raw_text):
     lines = [
         f"# {item.get('title') or 'Untitled'}",
@@ -74,19 +99,19 @@ def _format_card_markdown(item, raw_text):
     lines.append(f"- **Evidence Level**: {evidence}")
     lines.extend(["", "---", ""])
 
-    body = str(raw_text or "").strip()
+    body = _reorder_keywords_top(raw_text)
     if body:
         lines.append(body)
     else:
         for field, label in (
             ("quick_meta", "Quick Meta"),
+            ("keywords", "Keywords"),
             ("recommended_collection", "Recommended Collection"),
             ("problem", "Problem"),
             ("approach", "Approach"),
             ("results", "Results"),
             ("limitations", "Limitations"),
             ("reproducibility", "Reproducibility"),
-            ("keywords", "Keywords"),
         ):
             val = str(card.get(field) or "").strip()
             if val:

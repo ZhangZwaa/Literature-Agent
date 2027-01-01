@@ -382,6 +382,9 @@ Second line: 3-6 core methodology/technology terms separated by " · "
 Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence
 Do not include rationales here.
 
+[Keywords]
+5-8 English scientific keywords, comma-separated, regardless of output language.
+
 [Recommended Collection]
 Prioritize reusing existing subfolders so the library does not fragment into one-paper-per-folder, while always filing into a subcategory (depth >= 2).
 ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targets by themselves; prefer Research / Methods / Review over 04_Projects unless clearly project-specific):
@@ -406,9 +409,6 @@ In one or two compact paragraphs, explain what happened and whether the approach
 
 [Reproducibility]
 One compact line: Data: ... | Code: ... | Software/Repository: ... | Supplement: ...
-
-[Keywords]
-5-8 English scientific keywords, comma-separated, regardless of output language.
 
 [My Notes]
 Why useful to me:
@@ -457,6 +457,9 @@ RESEARCH CARD
 [Quick Meta]
 At most THREE short lines. First line: Paper Type | Research Area | Evidence: Abstract-only. Second line: 3-6 core methodology/technology terms separated by " · ". Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence.
 
+[Keywords]
+5-8 English scientific keywords, comma-separated.
+
 [Recommended Collection]
 Prioritize reusing existing subfolders so the library does not fragment into one-paper-per-folder, while always filing into a subcategory (depth >= 2).
 ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targets by themselves; prefer Research / Methods / Review over 04_Projects unless clearly project-specific):
@@ -481,9 +484,6 @@ Only limitations explicitly stated in the abstract. Otherwise write "Not stated 
 
 [Reproducibility]
 Only data/code/software/repository information explicitly stated in the abstract. Otherwise write "Not stated in abstract."
-
-[Keywords]
-5-8 English scientific keywords, comma-separated.
 
 [My Notes]
 Why useful to me:
