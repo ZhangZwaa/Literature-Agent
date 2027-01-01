@@ -1,5 +1,0 @@
-flask
-python-dotenv
-pymupdf
-google-genai
-sentence-transformers

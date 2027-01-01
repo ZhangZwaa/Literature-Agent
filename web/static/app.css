@@ -36,3 +36,11 @@ body.paper-reading-mode .wrap{max-width:1500px}
 .dangerbtn{background:#b3261e;color:#fff}
 .dangerbtn:hover{background:#931f18}
 .folderActions{display:flex;gap:6px;flex:0 0 auto}
+
+/* v2.2.0 Stage 2 quick filter and My Notes */
+.libFilterBar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0 8px;padding:7px;background:#f7f8fa;border:1px solid #e4e8ec;border-radius:8px}
+.libFilterBar input{flex:1;min-width:130px;padding:5px 8px;border:1px solid #cfd6dd;border-radius:6px;font:inherit;font-size:12px}
+.libFilterBar select{padding:5px 7px;border:1px solid #cfd6dd;border-radius:6px;font:inherit;font-size:12px;background:#fff;max-width:135px}
+.paperNotesBox{margin-top:10px;border:1px solid #e4e8ed;border-radius:8px;padding:9px 11px;background:#fafbfc}
+.paperNotesHeader{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:13px}
+.paperNotesBox textarea{width:100%;padding:7px 9px;border:1px solid #cfd6dd;border-radius:7px;font:inherit;font-size:13px;resize:vertical;background:#fff}

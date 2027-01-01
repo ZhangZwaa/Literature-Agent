@@ -1,6 +1,10 @@
 from pathlib import Path
 import json, os, urllib.request
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*args, **kwargs):
+        return False
 
 DEFAULT = {
     "provider": "gemini",

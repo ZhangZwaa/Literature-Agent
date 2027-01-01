@@ -246,12 +246,165 @@ def run():
             cache_unfiled = lib.build_cache_payload(stale_settings)
             assert any(n["key"] == UNFILED_KEY for n in cache_unfiled["tree"]), "Unfiled safeguard node missing"
 
-            # 11. Delete item cleanly.
+            # 11. Unified LLMRouter routing modes and both-empty validation.
+            from core.llm_provider import LLMRouter
+            p_llm = tmp_path / "llm.json"
+            l_llm = tmp_path / "local_llm.json"
+            router = LLMRouter(p_llm, l_llm, base_dir=tmp_path)
+            empty_rejected = False
+            try:
+                router.save_models({"model": ""}, {"model": "", "enabled": False})
+            except ValueError as exc:
+                empty_rejected = str(exc) == "Configure at least one model: Online LLM or Local LLM."
+            assert empty_rejected, "LLMRouter must reject saving when both Online and Local models are empty"
+
+            st_online = router.save_models({"provider": "gemini", "model": "gemini-4-hydrogen"}, {"model": "", "enabled": False})
+            assert st_online["routing_mode"] == "online_only"
+            assert st_online["active_heavy"]["route"] == "online"
+            assert st_online["active_light"]["route"] == "online"
+
+            st_local = router.save_models({"model": ""}, {"provider": "ollama", "model": "qwen2.5:7b", "enabled": True})
+            assert st_local["routing_mode"] == "local_only"
+            assert st_local["active_heavy"]["route"] == "local"
+            assert st_local["active_light"]["route"] == "local"
+
+            st_hybrid = router.save_models({"provider": "gemini", "model": "gemini-4-hydrogen"}, {"provider": "ollama", "model": "qwen2.5:7b", "enabled": True})
+            assert st_hybrid["routing_mode"] == "hybrid"
+            assert st_hybrid["active_heavy"]["route"] == "online"
+            assert st_hybrid["active_light"]["route"] == "local"
+
+            # 12. Optional backup directory: disabled when empty, unsafe path guard, consistent SQLite+PDF+notes snapshot.
+            assert lib.backup_status({"backup": {"directory": ""}})["configured"] is False
+            empty_backup_raised = False
+            try:
+                lib.backup_now(raw_dir="", settings=stale_settings)
+            except ValueError:
+                empty_backup_raised = True
+            assert empty_backup_raised, "backup_now must refuse to run when backup directory is empty"
+
+            for bad_dir in (tmp_path, tmp_path / "data" / "sub", mirror_dir):
+                rejected = False
+                try:
+                    lib.resolve_backup_dir(str(bad_dir), settings=stale_settings)
+                except ValueError:
+                    rejected = True
+                assert rejected, f"resolve_backup_dir must reject unsafe path: {bad_dir}"
+
+            backup_dir = tmp_path / "backups"
+            b_settings = dict(stale_settings, backup={"directory": str(backup_dir)})
+            b_res = lib.backup_now(settings=b_settings)
+            snap = Path(b_res["snapshot_dir"])
+            assert (snap / "literature.db").is_file()
+            assert (snap / "backup_manifest.json").is_file()
+            assert (snap / "notes_and_cards.json").is_file()
+            assert b_res["pdf_count"] >= 1
+            assert list((snap / "pdfs").glob("*.pdf"))
+            bconn = sqlite3.connect(str(snap / "literature.db"))
+            try:
+                b_items_count = bconn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            finally:
+                bconn.close()
+            assert b_items_count == 2
+            b_status = lib.backup_status(b_settings)
+            assert b_status["configured"] is True and b_status["last_backup"]["snapshot_dir"] == str(snap)
+
+            # 13. BibTeX & RIS import (with Zotero local PDF path escaping & RIS L1), dedupe, and BibTeX/RIS/APA export.
+            from core.bib_io import parse_bibtex, parse_ris, parse_references, export_bibtex, export_ris, export_apa
+
+            win_parsed = parse_bibtex(
+                r"""@article{zotwin,
+                  title = {Windows Path Paper},
+                  author = {Doe, Jane and Smith, John},
+                  year = {2025},
+                  file = {Full Text PDF:C\:/Users/Tester/Papers/win_paper.pdf:application/pdf}
+                }"""
+            )
+            assert win_parsed and win_parsed[0]["local_files"] == ["C:/Users/Tester/Papers/win_paper.pdf"]
+
+            bib_pdf = tmp_path / "bib_attached.pdf"
+            bib_pdf.write_bytes(_MINIMAL_PDF)
+            ris_pdf = tmp_path / "ris_attached.pdf"
+            ris_pdf.write_bytes(_MINIMAL_PDF)
+
+            bib_file_val = str(bib_pdf).replace("\\", "/").replace(":", "\\:")
+            bib_text = (
+                "@article{smith2024graph,\n"
+                "  title = {{Graph Neural} Models for Spatial Omics},\n"
+                "  author = {Smith, Alice and B\\\"{o}hm, Bob},\n"
+                "  journal = {Nature Methods},\n"
+                "  year = {2024},\n"
+                "  doi = {10.1038/s41592-024-99999-1},\n"
+                "  keywords = {spatial, gnn},\n"
+                f"  file = {{PDF:{bib_file_val}:application/pdf}}\n"
+                "}\n"
+            )
+            fmt_b, recs_b = parse_references(bib_text, "zotero_export.bib")
+            assert fmt_b == "bibtex" and len(recs_b) == 1
+            assert recs_b[0]["authors"][1]["name"] == "Bob Böhm"
+            rec_b = dict(recs_b[0])
+            b_local = rec_b.pop("local_files")
+            b_tags = rec_b.pop("tags")
+            b_item, b_dup = lib.add_item(rec_b, tags=b_tags, source_origin="import_bibtex", settings=stale_settings)
+            assert not b_dup
+            assert b_local and Path(b_local[0]).is_file()
+            lib.attach_pdf(b_item["key"], b_local[0], source="zotero_import", storage_dir=pdf_dir, settings=stale_settings)
+            assert lib.get_item(b_item["key"])["has_pdf"] is True
+            # Duplicate BibTeX import must merge into existing item.
+            b_item_dup, is_b_dup = lib.add_item(rec_b, tags=["extra"], source_origin="import_bibtex", settings=stale_settings)
+            assert is_b_dup and b_item_dup["key"] == b_item["key"]
+
+            ris_text = (
+                "TY  - JOUR\n"
+                "TI  - Single-Cell Atlas Benchmark\n"
+                "AU  - Lee, Clara\n"
+                "PY  - 2023\n"
+                "JO  - Bioinformatics\n"
+                "DO  - 10.1093/bioinformatics/btz999\n"
+                "KW  - benchmark\n"
+                f"L1  - {ris_pdf.as_uri()}\n"
+                "ER  - \n"
+            )
+            fmt_r, recs_r = parse_references(ris_text, "export.ris")
+            assert fmt_r == "ris" and len(recs_r) == 1
+            rec_r = dict(recs_r[0])
+            r_local = rec_r.pop("local_files")
+            r_tags = rec_r.pop("tags")
+            r_item, r_dup = lib.add_item(rec_r, tags=r_tags, source_origin="import_ris", settings=stale_settings)
+            assert not r_dup and r_local and Path(r_local[0]).is_file()
+            lib.attach_pdf(r_item["key"], r_local[0], source="zotero_import", storage_dir=pdf_dir, settings=stale_settings)
+            assert lib.get_item(r_item["key"])["has_pdf"] is True
+
+            bib_out = export_bibtex([lib.get_item(b_item["key"]), lib.get_item(r_item["key"])])
+            assert "@article{" in bib_out and "10.1038/s41592-024-99999-1" in bib_out and "10.1093/bioinformatics/btz999" in bib_out
+            ris_out = export_ris([lib.get_item(b_item["key"])])
+            assert "TY  - JOUR" in ris_out and "DO  - 10.1038/s41592-024-99999-1" in ris_out and "ER  - " in ris_out
+            apa_out = export_apa(lib.get_item(b_item["key"]))
+            assert "Smith, A." in apa_out and "(2024)" in apa_out and "https://doi.org/10.1038/s41592-024-99999-1" in apa_out
+
+            # 14. Mirror notes.md sync & pruning when user_notes are cleared.
+            mirror_unsafe_data = False
+            try:
+                mirror.resolve_mirror_dir(str(tmp_path / "data" / "pdfs"), settings=stale_settings)
+            except ValueError:
+                mirror_unsafe_data = True
+            assert mirror_unsafe_data, "LocalMirror must reject directories inside data/"
+
+            m_notes = mirror.sync(stale_settings, force=True)
+            item1_dirs_n = list(mirror_dir.rglob(f"*__{item1['key']}"))
+            assert item1_dirs_n and (item1_dirs_n[0] / "notes.md").is_file(), "notes.md should be synced for non-empty user_notes"
+            assert "Must re-read" in (item1_dirs_n[0] / "notes.md").read_text(encoding="utf-8")
+            assert m_notes["stats"]["notes_written"] >= 1
+
+            lib.update_item(item1["key"], {"user_notes": ""})
+            mirror.sync(stale_settings, force=True)
+            assert not (item1_dirs_n[0] / "notes.md").exists(), "notes.md should be pruned when user_notes are cleared"
+
+            # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None
 
             # Encourage Windows handle release before TemporaryDirectory cleanup.
-            del mirror, lib
+            del mirror, lib, router
             gc.collect()
     finally:
         if prev_db_env is None:

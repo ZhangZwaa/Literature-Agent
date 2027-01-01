@@ -47,6 +47,7 @@ _cache_lock = threading.Lock()
 _cache_syncing = False
 from core.local_store import usage_summary, usage_history, clear_usage_history, upsert_paper
 from core.local_mirror import LocalMirror
+from core.bib_io import parse_references, export_bibtex, export_ris, export_apa
 from core.local_library import (
     LocalLibrary,
     fetch_metadata_by_identifier,
@@ -2402,6 +2403,403 @@ def item_delete_api(item_key):
         return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
 
 
+@app.post('/library/import-bib')
+def library_import_bib():
+    """Batch import .bib / .ris files (including Zotero local PDF paths) with deduplication."""
+    uploads = []
+    if request.files:
+        files = request.files.getlist('files') or request.files.getlist('file')
+        for f in files:
+            raw_bytes = f.read()
+            try:
+                text = raw_bytes.decode('utf-8-sig')
+            except UnicodeDecodeError:
+                text = raw_bytes.decode('latin-1', errors='replace')
+            uploads.append((str(f.filename or 'references.bib'), text))
+        raw_cols = request.form.get('collection_keys', '').strip()
+        collection_keys = [x.strip() for x in raw_cols.split(',') if x.strip()] if raw_cols else []
+        auto_oa_pdf = str(request.form.get('auto_oa_pdf', 'false')).lower() in ('1', 'true', 'yes')
+        import_local_pdfs = str(request.form.get('import_local_pdfs', 'true')).lower() not in ('0', 'false', 'no')
+    else:
+        data = request.get_json(silent=True) or {}
+        text = str(data.get('text') or '')
+        if not text.strip():
+            return jsonify(ok=False, message='Upload a .bib/.ris file or provide reference text.'), 400
+        uploads.append((str(data.get('filename') or 'references.bib'), text))
+        raw_cols = data.get('collection_keys') or []
+        collection_keys = [str(x).strip() for x in (raw_cols if isinstance(raw_cols, list) else str(raw_cols).split(',')) if str(x).strip()]
+        auto_oa_pdf = bool(data.get('auto_oa_pdf', False))
+        import_local_pdfs = bool(data.get('import_local_pdfs', True))
+
+    if not uploads:
+        return jsonify(ok=False, message='Please select at least one .bib or .ris file.'), 400
+
+    lib = _lib()
+    settings = read_settings()
+    storage_dir = lib.get_pdf_storage_dir(settings)
+    contact = str((settings.get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
+
+    imported = 0
+    duplicates = 0
+    pdfs_attached = 0
+    oa_recovered = 0
+    results = []
+    errors = []
+    formats_seen = []
+
+    for fname, content in uploads:
+        try:
+            fmt, recs = parse_references(content, filename=fname)
+            if fmt not in formats_seen:
+                formats_seen.append(fmt)
+            if not recs:
+                errors.append({'filename': fname, 'error': 'No valid BibTeX/RIS records found.'})
+                continue
+            for rec in recs:
+                try:
+                    local_files = list(rec.pop('local_files', []) or [])
+                    tags = rec.pop('tags', []) or []
+                    item, is_dup = lib.add_item(
+                        rec,
+                        collection_keys=collection_keys,
+                        tags=tags,
+                        source_origin=f'import_{fmt}',
+                        deduplicate=True,
+                        settings=settings,
+                    )
+                    if is_dup:
+                        duplicates += 1
+                    else:
+                        imported += 1
+
+                    pdf_ok = bool(item.get('has_pdf'))
+                    pdf_note = ''
+                    if import_local_pdfs and not pdf_ok and local_files:
+                        for raw_fp in local_files:
+                            p = Path(raw_fp).expanduser()
+                            if p.is_file() and p.suffix.lower() == '.pdf':
+                                try:
+                                    lib.attach_pdf(
+                                        item['key'],
+                                        p,
+                                        source='zotero_import',
+                                        original_filename=p.name,
+                                        storage_dir=storage_dir,
+                                        settings=settings,
+                                    )
+                                    pdf_ok = True
+                                    pdfs_attached += 1
+                                    pdf_note = 'local PDF imported'
+                                    break
+                                except Exception:
+                                    continue
+
+                    if auto_oa_pdf and not pdf_ok:
+                        try:
+                            cands = pdf_oa_candidates(item, contact)
+                            dl_path, prov = pdf_download_candidates(item, cands, storage_dir)
+                            if dl_path:
+                                lib.attach_pdf(
+                                    item['key'],
+                                    dl_path,
+                                    source=(prov or {}).get('source', 'oa_recovery'),
+                                    original_filename=dl_path.name,
+                                    storage_dir=storage_dir,
+                                    settings=settings,
+                                )
+                                pdf_ok = True
+                                oa_recovered += 1
+                                pdf_note = f"OA PDF ({(prov or {}).get('source', 'OA')})"
+                        except Exception:
+                            pass
+
+                    results.append({
+                        'item_key': item['key'],
+                        'title': item.get('title') or 'Untitled',
+                        'duplicate': is_dup,
+                        'has_pdf': pdf_ok,
+                        'pdf_note': pdf_note,
+                    })
+                except Exception as exc:
+                    errors.append({'filename': fname, 'title': rec.get('title', ''), 'error': f'{type(exc).__name__}: {exc}'})
+        except Exception as exc:
+            errors.append({'filename': fname, 'error': f'{type(exc).__name__}: {exc}'})
+
+    if results:
+        _refresh_dashboard_snapshot()
+    if not results and errors:
+        return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
+
+    msg = f"Imported {imported} new, {duplicates} duplicate(s)"
+    if pdfs_attached:
+        msg += f" · {pdfs_attached} local PDF(s) archived"
+    if oa_recovered:
+        msg += f" · {oa_recovered} OA PDF(s) downloaded"
+    if errors:
+        msg += f" · {len(errors)} error(s)"
+    return jsonify(
+        ok=True,
+        message=msg,
+        formats=formats_seen,
+        imported=imported,
+        duplicates=duplicates,
+        pdfs_attached=pdfs_attached,
+        oa_recovered=oa_recovered,
+        results=results,
+        errors=errors,
+    )
+
+
+def _collect_collection_subtree_keys(lib, root_key, include_subcollections=True):
+    colls = lib.list_collections()
+    keys = {root_key}
+    if not include_subcollections:
+        return keys
+    children = {}
+    for c in colls:
+        pk = c.get('parent_key')
+        if pk:
+            children.setdefault(pk, []).append(c['collection_key'])
+    stack = [root_key]
+    while stack:
+        cur = stack.pop()
+        for ch in children.get(cur, []):
+            if ch not in keys:
+                keys.add(ch)
+                stack.append(ch)
+    return keys
+
+
+@app.get('/item/<item_key>/export')
+def item_export_api(item_key):
+    """Export a single paper in BibTeX, RIS, or APA format."""
+    fmt = str(request.args.get('format') or 'bibtex').strip().lower()
+    if fmt == 'bib':
+        fmt = 'bibtex'
+    if fmt not in ('bibtex', 'ris', 'apa'):
+        return jsonify(ok=False, message='format must be bibtex, ris, or apa'), 400
+    item = _lib().get_item(item_key)
+    if not item:
+        return jsonify(ok=False, message='Paper not found'), 404
+    if fmt == 'bibtex':
+        content = export_bibtex(item)
+        ext, mime = 'bib', 'application/x-bibtex; charset=utf-8'
+    elif fmt == 'ris':
+        content = export_ris(item)
+        ext, mime = 'ris', 'application/x-research-info-systems; charset=utf-8'
+    else:
+        content = export_apa(item)
+        ext, mime = 'txt', 'text/plain; charset=utf-8'
+    filename = f"{item_key}.{ext}"
+    if str(request.args.get('download') or '').lower() in ('1', 'true', 'yes'):
+        return Response(content, mimetype=mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+    return jsonify(ok=True, item_key=item_key, format=fmt, filename=filename, content=content)
+
+
+@app.post('/library/export')
+def library_export_api():
+    """Export selected papers, a folder (with optional subfolders), or the entire library."""
+    data = request.get_json(silent=True) or {}
+    fmt = str(data.get('format') or 'bibtex').strip().lower()
+    if fmt == 'bib':
+        fmt = 'bibtex'
+    if fmt not in ('bibtex', 'ris'):
+        return jsonify(ok=False, message='format must be bibtex or ris'), 400
+    as_json = bool(data.get('as_json', False))
+    lib = _lib()
+    cache = lib.build_cache_payload(read_settings())
+    items_map = cache.get('items') or {}
+
+    selected_keys = [str(k).strip() for k in (data.get('item_keys') or []) if str(k).strip()]
+    collection_key = str(data.get('collection_key') or '').strip()
+    include_sub = bool(data.get('include_subcollections', True))
+
+    if selected_keys:
+        items = [items_map[k] for k in dict.fromkeys(selected_keys) if k in items_map]
+        label = 'selected_papers'
+    elif collection_key:
+        if collection_key == '__unfiled__':
+            items = [row for row in items_map.values() if not (row.get('collection_keys') or [])]
+            label = 'unfiled'
+        else:
+            col_keys = _collect_collection_subtree_keys(lib, collection_key, include_subcollections=include_sub)
+            items = [row for row in items_map.values() if any(ck in col_keys for ck in (row.get('collection_keys') or []))]
+            col_row = next((c for c in lib.list_collections() if c['collection_key'] == collection_key), None)
+            slug = re.sub(r'[^A-Za-z0-9_-]+', '_', (col_row or {}).get('name') or 'folder').strip('_') or 'folder'
+            label = slug
+    else:
+        items = list(items_map.values())
+        label = 'literature_library'
+
+    items.sort(key=lambda r: (str(r.get('year') or ''), str(r.get('title') or '').lower()))
+    if fmt == 'bibtex':
+        content = export_bibtex(items)
+        ext, mime = 'bib', 'application/x-bibtex; charset=utf-8'
+    else:
+        content = export_ris(items)
+        ext, mime = 'ris', 'application/x-research-info-systems; charset=utf-8'
+    filename = f"{label}.{ext}"
+    if as_json:
+        return jsonify(ok=True, format=fmt, count=len(items), filename=filename, content=content)
+    return Response(content, mimetype=mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+
+
+@app.put('/item/<item_key>/notes')
+def item_notes_update_api(item_key):
+    """Update editable user_notes for a paper and refresh the local mirror tree."""
+    data = request.get_json(silent=True) or {}
+    notes = str(data.get('user_notes') if 'user_notes' in data else data.get('notes', '') or '')
+    try:
+        updated = _lib().update_item(item_key, {'user_notes': notes})
+        _refresh_dashboard_snapshot()
+        return jsonify(ok=True, item_key=item_key, user_notes=updated.get('user_notes', ''), message='Notes saved')
+    except KeyError:
+        return jsonify(ok=False, message='Paper not found'), 404
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.get('/library/quick-add')
+def library_quick_add_page():
+    """Lightweight standalone popup for saving a webpage/paper via browser bookmarklet."""
+    import html as _html
+    url = str(request.args.get('url') or '').strip()
+    title = str(request.args.get('title') or '').strip()
+    doi = normalize_doi(request.args.get('doi') or '')
+    arxiv_id = normalize_arxiv(request.args.get('arxiv_id') or '')
+    pmid = normalize_pmid(request.args.get('pmid') or '')
+    abstract = str(request.args.get('abstract') or '').strip()
+
+    if url and not (doi or arxiv_id or pmid):
+        m_doi = re.search(r'(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)', url)
+        if m_doi:
+            doi = normalize_doi(m_doi.group(1))
+        m_arxiv = re.search(r'arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)', url, re.I)
+        if m_arxiv:
+            arxiv_id = normalize_arxiv(m_arxiv.group(1))
+        m_pmid = re.search(r'pubmed\.ncbi\.nlm\.nih\.gov/(\d{4,10})', url, re.I)
+        if m_pmid:
+            pmid = normalize_pmid(m_pmid.group(1))
+
+    e = lambda v: _html.escape(str(v or ''), quote=True)
+    page = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Quick Save - Literature Agent</title>
+<style>
+:root{{font-family:Segoe UI,Arial,sans-serif;color:#202124;background:#f5f6f8}}
+*{{box-sizing:border-box}}
+body{{margin:0;padding:16px}}
+.card{{background:#fff;border:1px solid #e0e4e8;border-radius:12px;padding:16px;max-width:520px;margin:0 auto}}
+h1{{margin:0 0 4px;font-size:18px}}
+.muted{{color:#69727b;font-size:12px}}
+.field{{margin:10px 0}}
+.field label{{display:block;font-size:12px;font-weight:600;color:#455a64;margin-bottom:3px}}
+input,select,textarea{{font:inherit;font-size:13px;width:100%;padding:7px 9px;border:1px solid #cfd6dd;border-radius:7px}}
+input[type=checkbox]{{width:auto}}
+.row2{{display:grid;grid-template-columns:1fr 1fr;gap:8px}}
+.actions{{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}}
+button{{border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;background:#1769e0;color:#fff}}
+button.secondary{{background:#edf1f5;color:#263238}}
+.ok{{color:#137333;font-size:13px}}
+.err{{color:#b42318;font-size:13px}}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Save to Literature Agent</h1>
+  <div class="muted">Confirm metadata before adding to your local SQLite library.</div>
+  <div class="field"><label for="qaTitle">Title</label><input id="qaTitle" value="{e(title)}" placeholder="Paper title"></div>
+  <div class="field"><label for="qaUrl">URL</label><input id="qaUrl" value="{e(url)}" placeholder="https://..."></div>
+  <div class="row2">
+    <div class="field"><label for="qaDoi">DOI</label><input id="qaDoi" value="{e(doi)}" placeholder="10.xxxx/..."></div>
+    <div class="field"><label for="qaArxiv">arXiv ID</label><input id="qaArxiv" value="{e(arxiv_id)}" placeholder="2401.12345"></div>
+  </div>
+  <div class="row2">
+    <div class="field"><label for="qaPmid">PMID</label><input id="qaPmid" value="{e(pmid)}" placeholder="12345678"></div>
+    <div class="field"><label for="qaFolder">Target folder</label><select id="qaFolder"><option value="">00_Inbox (default)</option></select></div>
+  </div>
+  <div class="field"><label for="qaAbstract">Abstract (optional)</label><textarea id="qaAbstract" rows="3">{e(abstract)}</textarea></div>
+  <div class="field"><label style="display:flex;gap:6px;align-items:center;font-weight:500"><input id="qaFetchMeta" type="checkbox" checked> Enrich metadata from DOI / arXiv / PMID</label></div>
+  <div class="field"><label style="display:flex;gap:6px;align-items:center;font-weight:500"><input id="qaFetchPdf" type="checkbox" checked> Try fetching open-access PDF</label></div>
+  <div class="actions">
+    <button id="qaSaveBtn" onclick="saveQuickPaper()">Save Paper</button>
+    <button class="secondary" onclick="window.close()">Close</button>
+    <span id="qaMsg" class="muted"></span>
+  </div>
+</div>
+<script>
+async function loadFolders() {{
+  try {{
+    const r = await fetch('/library/tree');
+    const x = await r.json();
+    const sel = document.getElementById('qaFolder');
+    const rows = [];
+    function walk(nodes, parts) {{
+      for (const n of (nodes || [])) {{
+        if (n.key === '__unfiled__') continue;
+        const p = [...parts, n.name];
+        rows.push({{ key: n.key, label: p.join(' -> ') }});
+        walk(n.children || [], p);
+      }}
+    }}
+    walk(x.tree || [], []);
+    for (const row of rows) {{
+      const opt = document.createElement('option');
+      opt.value = row.key;
+      opt.textContent = row.label;
+      sel.appendChild(opt);
+    }}
+  }} catch (e) {{}}
+}}
+async function saveQuickPaper() {{
+  const btn = document.getElementById('qaSaveBtn');
+  const msg = document.getElementById('qaMsg');
+  const folder = document.getElementById('qaFolder').value;
+  const payload = {{
+    title: document.getElementById('qaTitle').value.trim(),
+    url: document.getElementById('qaUrl').value.trim(),
+    doi: document.getElementById('qaDoi').value.trim(),
+    arxiv_id: document.getElementById('qaArxiv').value.trim(),
+    pmid: document.getElementById('qaPmid').value.trim(),
+    abstract: document.getElementById('qaAbstract').value.trim(),
+    fetch_metadata: document.getElementById('qaFetchMeta').checked,
+    fetch_pdf: document.getElementById('qaFetchPdf').checked,
+    collection_keys: folder ? [folder] : [],
+  }};
+  if (!payload.title && !payload.doi && !payload.arxiv_id && !payload.pmid) {{
+    msg.className = 'err';
+    msg.textContent = 'Provide a title or a DOI / arXiv ID / PMID.';
+    return;
+  }}
+  btn.disabled = true;
+  msg.className = 'muted';
+  msg.textContent = 'Saving...';
+  try {{
+    const r = await fetch('/library/add', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(payload),
+    }});
+    const x = await r.json();
+    if (!r.ok || x.ok === false) throw Error(x.message || x.error || ('HTTP ' + r.status));
+    msg.className = 'ok';
+    msg.textContent = (x.message || 'Saved!') + ' You can close this window.';
+  }} catch (err) {{
+    msg.className = 'err';
+    msg.textContent = err.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+loadFolders();
+</script>
+</body>
+</html>"""
+    return Response(page, mimetype='text/html', headers={'Cache-Control': 'no-store, max-age=0'})
+
+
 # ============================================================
 # MANUAL PDF RECOVERY
 # ============================================================
@@ -3162,12 +3560,12 @@ def dashboard():
 def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
-        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'local_llm.py'
+        STATIC_DIR / 'app.css', STATIC_DIR / 'app.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'bib_io.py', BASE_DIR / 'core' / 'local_llm.py'
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/watch/compile'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/watch/compile'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

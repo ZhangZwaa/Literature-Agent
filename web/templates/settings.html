@@ -120,6 +120,20 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
       </div>
     </div>
 
+    <hr class="divider">
+    <div class="subhead">Browser Quick-Save Bookmarklet</div>
+    <div class="row">
+      <b>Quick-Save</b>
+      <div>
+        <div class="inline">
+          <a id="bookmarkletLink" href="#" onclick="return false;" title="Drag this link to your browser bookmarks bar" style="display:inline-block;padding:6px 12px;border-radius:7px;background:#1769e0;color:#fff;text-decoration:none;font-weight:600;font-size:13px;cursor:grab">Save to Literature Agent</a>
+          <button type="button" class="secondary smallbtn" onclick="copyBookmarklet()">Copy Bookmarklet</button>
+          <span id="bookmarkletMsg" class="muted"></span>
+        </div>
+        <div class="muted" style="margin-top:4px">Drag the button to your browser bookmarks bar. On any paper page (DOI, arXiv, PubMed, journal), click it to open a quick-save popup into <code>00_Inbox</code>.</div>
+      </div>
+    </div>
+
     <div class="inline" style="margin-top:14px">
       <button type="button" onclick="saveGeneralAndStorage()">Save General &amp; Storage</button>
       <span id="gmsg" class="muted"></span>
@@ -914,6 +928,34 @@ async function runOneTask(i) {
   }
 }
 
+function _buildBookmarkletHref() {
+  const origin = window.location.origin;
+  const code = `(function(){var q=function(s){var e=document.querySelector(s);return e?(e.content||'').trim():''};var u=location.href;var t=q('meta[name="citation_title"]')||q('meta[property="og:title"]')||document.title||'';var d=q('meta[name="citation_doi"]')||q('meta[name="dc.identifier"]')||q('meta[name="DC.Identifier"]')||'';if(!/10\\.\\d{4,9}\\//.test(d)){var m=u.match(/10\\.\\d{4,9}\\/[-._;()\\/:A-Za-z0-9]+/);d=m?m[0]:'';}var a=q('meta[name="citation_arxiv_id"]')||'';if(!a){var am=u.match(/arxiv\\.org\\/(?:abs|pdf)\\/([0-9]{4}\\.[0-9]{4,5}(?:v\\d+)?)/i);a=am?am[1]:'';}var p=q('meta[name="citation_pmid"]')||'';if(!p){var pm=u.match(/pubmed\\.ncbi\\.nlm\\.nih\\.gov\\/(\\d{4,10})/i);p=pm?pm[1]:'';}var url='${origin}/library/quick-add?url='+encodeURIComponent(u)+'&title='+encodeURIComponent(t)+'&doi='+encodeURIComponent(d)+'&arxiv_id='+encodeURIComponent(a)+'&pmid='+encodeURIComponent(p);window.open(url,'litAgentQuickSave','width=580,height=660,scrollbars=yes,resizable=yes');})();`;
+  return 'javascript:' + code;
+}
+
+function initBookmarklet() {
+  const a = document.getElementById('bookmarkletLink');
+  if (!a) return;
+  a.setAttribute('href', _buildBookmarkletHref());
+  a.onclick = function() {
+    setStatus('bookmarkletMsg', 'Drag this button onto your bookmarks bar (or click Copy Bookmarklet).', 'muted');
+    return false;
+  };
+}
+
+async function copyBookmarklet() {
+  const href = _buildBookmarkletHref();
+  try {
+    await navigator.clipboard.writeText(href);
+    setStatus('bookmarkletMsg', 'Bookmarklet copied to clipboard.', 'okText');
+  } catch (e) {
+    window.prompt('Copy this bookmarklet URL:', href);
+    setStatus('bookmarkletMsg', 'Copy manually from the prompt.', 'muted');
+  }
+}
+
+initBookmarklet();
 loadGeneralAndStorage();
 loadModels();
 loadUsageSummary();
