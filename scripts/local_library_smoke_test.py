@@ -589,11 +589,80 @@ def run():
                 with conn(db_path) as c:
                     c.execute("DELETE FROM attachments WHERE attachment_key='STAGED_ATT_TEST'")
 
-            # 19. Smarter AI filing recommendation parsing & validation.
-            from core.research_card import parse_filing_recommendations
+            # 19. Smarter AI filing recommendation parsing & validation (depth >= 2 enforced).
+            from core.research_card import parse_filing_recommendations, split_filing_folder_context
 
             sub_research = lib.create_collection("Transformers", parent_key=roles["research"])
+            sub_methods_catchall = lib.create_collection("Fundamental", parent_key=roles["methods"])
+            lib.create_collection("Temp_Staging", parent_key=inbox_key)
+            # Leave 03_Review intentionally with NO subfolders.
             catalog = lib.collection_catalog()
+
+            ctx = split_filing_folder_context(catalog, inbox_key=inbox_key)
+            for root_name in ("01_Research", "02_Methods", "03_Review", "04_Projects"):
+                assert root_name in ctx["roots"], f"Expected root {root_name} in {ctx['roots']}"
+                assert root_name not in ctx["subfolders"], f"Depth-1 root {root_name} must not appear in subfolders"
+            assert "00_Inbox" not in ctx["roots"] and "00_Inbox" not in ctx["subfolders"]
+            assert "00_Inbox -> Temp_Staging" not in ctx["subfolders"]
+            assert "01_Research -> Transformers" in ctx["subfolders"]
+            assert "02_Methods -> Fundamental" in ctx["subfolders"]
+
+            root_only_ctx = split_filing_folder_context(
+                [r for r in catalog if len(r["parts"]) == 1],
+                inbox_key=inbox_key,
+            )
+            assert root_only_ctx["subfolders"] == []
+
+            # Bare depth-1 roots must never be accepted in existing or suggested_new (structured or legacy).
+            for bare_root in ("01_Research", "02_Methods", "03_Review", "04_Projects"):
+                rec_bare = parse_filing_recommendations(
+                    f"Existing Folder: {bare_root}\nNew Folder Suggestion: NONE",
+                    existing_catalog=catalog,
+                )
+                assert rec_bare["existing"] == [] and rec_bare["suggested_new"] == [], rec_bare
+                rec_bare_new = parse_filing_recommendations(
+                    f"Existing Folder: NONE\nNew Folder Suggestion: {bare_root}",
+                    existing_catalog=catalog,
+                )
+                assert rec_bare_new["existing"] == [] and rec_bare_new["suggested_new"] == [], rec_bare_new
+                rec_bare_nocat = parse_filing_recommendations(
+                    f"Existing Folder: {bare_root}\nNew Folder Suggestion: {bare_root}",
+                    existing_catalog=None,
+                )
+                assert rec_bare_nocat["existing"] == [] and rec_bare_nocat["suggested_new"] == [], rec_bare_nocat
+                rec_bare_legacy = parse_filing_recommendations(bare_root, existing_catalog=catalog)
+                assert rec_bare_legacy["existing"] == [] and rec_bare_legacy["suggested_new"] == [], rec_bare_legacy
+
+            # Review paper when 03_Review has no subfolders yields empty existing + depth-2 suggestion.
+            rec_review = parse_filing_recommendations(
+                "Existing Folder: NONE\nNew Folder Suggestion: 03_Review -> LLM_Agents",
+                existing_catalog=catalog,
+            )
+            assert rec_review["existing"] == []
+            assert rec_review["suggested_new"] == ["03_Review -> LLM_Agents"]
+
+            # Even if LLM mistakenly outputs bare 03_Review alongside a valid subfolder suggestion, strip bare root.
+            rec_review_mixed = parse_filing_recommendations(
+                "Existing Folder: 03_Review\nNew Folder Suggestion: 03_Review -> LLM_Agents",
+                existing_catalog=catalog,
+            )
+            assert rec_review_mixed["existing"] == []
+            assert rec_review_mixed["suggested_new"] == ["03_Review -> LLM_Agents"]
+
+            # Broad catch-all existing subfolder + optional cleaner reusable topic subfolder both preserved.
+            rec_both = parse_filing_recommendations(
+                "Existing Folder: 02_Methods -> Fundamental\nNew Folder Suggestion: 02_Methods -> LLM_Evaluation",
+                existing_catalog=catalog,
+            )
+            assert rec_both["existing"] == [{"key": sub_methods_catchall["key"], "path": "02_Methods -> Fundamental"}]
+            assert rec_both["suggested_new"] == ["02_Methods -> LLM_Evaluation"]
+
+            # Subfolder nested under 00_Inbox must never be accepted as existing.
+            rec_inbox_sub = parse_filing_recommendations(
+                "Existing Folder: 00_Inbox -> Temp_Staging\nNew Folder Suggestion: NONE",
+                existing_catalog=catalog,
+            )
+            assert rec_inbox_sub["existing"] == []
 
             rec_valid = parse_filing_recommendations(
                 "Existing Folder: 01_Research -> Transformers\nNew Folder Suggestion: NONE",
@@ -625,6 +694,47 @@ def run():
             assert rec_legacy["is_legacy"] is True
             assert rec_legacy["existing"] == [{"key": sub_research["key"], "path": "01_Research -> Transformers"}]
             assert rec_legacy["suggested_new"] == ["02_Methods -> Brand New Method"]
+
+            # 19b. Research Card [Keywords] top-placement parser & mirror ordering tests.
+            from core.research_card import parse_research_card
+            from core.local_mirror import _format_card_markdown
+
+            new_order_raw = (
+                "RESEARCH CARD\n\n"
+                "[Quick Meta]\nMethods | NLP | Evidence: High\nTransformer\nCitation: Methods\n\n"
+                "[Keywords]\ntransformer, attention, agents\n\n"
+                "[Recommended Collection]\nExisting Folder: 01_Research -> Transformers\nNew Folder Suggestion: NONE\n\n"
+                "[Problem]\nSequence modeling bottleneck.\n\n"
+                "[Approach]\nSelf-attention layers.\n\n"
+                "[Results]\nImproved BLEU.\n\n"
+                "[Limitations]\n- Quadratic complexity.\n\n"
+                "[Reproducibility]\nCode: https://github.com/example/repo\n"
+            )
+            legacy_order_raw = (
+                "RESEARCH CARD\n\n"
+                "[Quick Meta]\nMethods | NLP | Evidence: High\nTransformer\nCitation: Methods\n\n"
+                "[Recommended Collection]\n01_Research -> Transformers\n\n"
+                "[Problem]\nSequence modeling bottleneck.\n\n"
+                "[Approach]\nSelf-attention layers.\n\n"
+                "[Results]\nImproved BLEU.\n\n"
+                "[Limitations]\n- Quadratic complexity.\n\n"
+                "[Reproducibility]\nCode: https://github.com/example/repo\n\n"
+                "[Keywords]\ntransformer, attention, agents\n"
+            )
+            parsed_new = parse_research_card(new_order_raw)
+            parsed_old = parse_research_card(legacy_order_raw)
+            assert parsed_new["keywords"] == "transformer, attention, agents"
+            assert parsed_old["keywords"] == "transformer, attention, agents"
+            assert parsed_new["problem"] == parsed_old["problem"] == "Sequence modeling bottleneck."
+            assert parsed_new["reproducibility"] == parsed_old["reproducibility"] == "Code: https://github.com/example/repo"
+            assert "Methods | NLP" in parsed_new["quick_meta"]
+
+            md_new = _format_card_markdown({"key": "K1", "title": "Test"}, new_order_raw)
+            md_old = _format_card_markdown({"key": "K1", "title": "Test"}, legacy_order_raw)
+            md_struct = _format_card_markdown({"key": "K1", "title": "Test", "card": parsed_new}, "")
+            assert md_new.index("[Keywords]") < md_new.index("[Problem]")
+            assert md_old.index("[Keywords]") < md_old.index("[Problem]")
+            assert md_struct.index("## Keywords") < md_struct.index("## Problem")
 
             # 20. Ollama num_ctx config persistence, clamping, and request payload forwarding.
             from core.local_llm import LocalLLM

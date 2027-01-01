@@ -17,13 +17,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.3.1"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.3.0"
+SERVICE_VERSION = "2.3.1"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -83,7 +83,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'

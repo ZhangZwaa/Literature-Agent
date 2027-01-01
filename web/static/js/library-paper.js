@@ -175,11 +175,18 @@ async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._pap
 async function waitForManualJob(k){let seen=false,lastStage='';for(let i=0;i<420;i++){await new Promise(r=>setTimeout(r,500));let s=await api('/status');if(s.stage_message&&s.stage_message!==lastStage){lastStage=s.stage_message;paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(s.stage_message)+'</div>'}if(s.running){seen=true;continue}if(seen||s.finished_at){if(s.last_error){markJobToastHandled(s.finished_at);throw Error(s.last_error)}return s}}throw Error('Analysis status polling timed out')}
 function openCard(){if(!selectedKey)return;openModal('cardModal')}
 async function renderResearchCard(c){
-  const section=(title,body)=>body?`<div class="rcSection"><h3><strong>${esc(title)}</strong></h3><div class="body">${mathEsc(body)}</div></div>`:'';
+  const section=(title,body)=>body?`<div class="rcSection"><h3><strong>${esc(title)}</strong></h3><div class="body">${formatCardBody(body)}</div></div>`:'';
+  const renderKeywordsBlock=(raw)=>{
+    const items=String(raw||'').split(/[,;·|\n]+/).map(s=>s.trim()).filter(Boolean);
+    if(!items.length)return '';
+    const pills=items.map(kw=>`<span class="rcKeywordPill">${mathEsc(kw)}</span>`).join('');
+    return `<div class="rcSection rcKeywords"><h3><strong>KEYWORDS</strong></h3><div class="rcKeywordPills">${pills}</div></div>`;
+  };
   if(c.quick_meta||c.problem||c.approach||c.results){
-    let pm=window._currentPaperMeta||{};let pub=dateOnly(pm.published||pm.year||'');let added=pm.date_added||'';let metaPrefix=pub?`<div style="font-weight:700;margin-bottom:5px">Published: ${esc(pub)}</div>`:'';let addedLine=added?`<div class="muted" style="margin:-7px 0 12px">Added to library: ${esc(added.replace('T',' ').replace('Z',''))}</div>`:'';inlineCard.innerHTML=metaPrefix+(c.quick_meta?`<div class="rcMetaStrong">${mathEsc(stripPriority(c.quick_meta)).replace(/^(Line\s*[123]\s*:\s*)/gim,'')}</div>`:'')+addedLine+
+    let pm=window._currentPaperMeta||{};let pub=dateOnly(pm.published||pm.year||'');let added=pm.date_added||'';let addedLocal=formatLocalTimestamp(added);let metaPrefix=pub?`<div style="font-weight:700;margin-bottom:5px">Published: ${esc(pub)}</div>`:'';let addedLine=addedLocal?`<div class="muted" style="margin:-7px 0 12px">Added to library: ${esc(addedLocal)}</div>`:'';inlineCard.innerHTML=metaPrefix+(c.quick_meta?`<div class="rcMetaStrong">${mathEsc(stripPriority(c.quick_meta)).replace(/^(Line\s*[123]\s*:\s*)/gim,'')}</div>`:'')+addedLine+
+      renderKeywordsBlock(c.keywords)+
       section('PROBLEM',c.problem)+section('APPROACH',c.approach)+section('RESULTS',c.results)+
-      section('LIMITATIONS',c.limitations)+section('REPRODUCIBILITY',c.reproducibility)+section('KEYWORDS',c.keywords);
+      section('LIMITATIONS',c.limitations)+section('REPRODUCIBILITY',c.reproducibility);
     inlineCard.scrollTop=0; return;
   }
   // Legacy cards: emphasize structure only. No keyword guessing and no re-analysis required.
@@ -191,7 +198,8 @@ async function renderResearchCard(c){
   let pr=splitRationale(c.priority), ev=splitRationale(c.evidence), mv=splitRationale(c.methodological_value), nv=splitRationale(c.novelty);
   let first=[c.paper_type,c.research_area,ev.main?('Evidence '+ev.main):''].filter(Boolean).join(' · ');
   let html=`<div class="rcMetaStrong">${mathEsc(first)}${c.methodology?'\n'+mathEsc(c.methodology):''}</div>`;
-  const labeled=(label,text)=>text?`<div class="rcLabel">${esc(label)}</div><div class="rcText">${mathEsc(text)}</div>`:'';
+  html+=renderKeywordsBlock(c.keywords);
+  const labeled=(label,text)=>text?`<div class="rcLabel">${esc(label)}</div><div class="rcText">${formatCardBody(text)}</div>`:'';
   html+=labeled('EVIDENCE RATIONALE',ev.rationale);
   html+=labeled('METHODOLOGICAL VALUE',mv.main)+(mv.rationale?labeled('RATIONALE',mv.rationale):'');
   html+=labeled('NOVELTY',nv.main)+(nv.rationale?labeled('RATIONALE',nv.rationale):'');
@@ -226,13 +234,14 @@ function resolveRecommendationRoot(path){
   return path;
 }
 function showRecommendation(recData,rawFallback=''){
+  const isSubfolder=p=>String(p||'').split(' -> ').map(s=>s.trim()).filter(Boolean).length>=2;
   let existing=[],suggestedNew=[];
   if(recData&&typeof recData==='object'&&(Array.isArray(recData.existing)||Array.isArray(recData.suggested_new))){
-    existing=recData.existing||[];
-    suggestedNew=recData.suggested_new||[];
+    existing=(recData.existing||[]).filter(ex=>ex&&isSubfolder(ex.path));
+    suggestedNew=(recData.suggested_new||[]).filter(isSubfolder);
   }else{
     let raw=typeof recData==='string'?recData:rawFallback;
-    let paths=recommendationPaths(raw).map(resolveRecommendationRoot);
+    let paths=recommendationPaths(raw).map(resolveRecommendationRoot).filter(isSubfolder);
     for(const p of paths){
       let ex=collectionRows.find(x=>x.path.toLowerCase()===p.toLowerCase());
       if(ex)existing.push({key:ex.key,path:ex.path});
@@ -243,15 +252,16 @@ function showRecommendation(recData,rawFallback=''){
   recommend.classList.remove('hidden');
   window._recNewPaths=suggestedNew.slice();
   let html='<b>★ AI Filing Recommendations</b>';
-  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Folder</div>';
+  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Subfolder</div>';
   if(existing.length){
     html+=existing.map(ex=>`<div style="margin-top:5px"><span class="recBadgeExisting">Existing</span>${esc(ex.path)} <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`).join('');
   }else{
-    html+='<div class="muted" style="margin-top:3px">No closely matching existing folder.</div>';
+    html+='<div class="muted" style="margin-top:3px">No closely matching existing subfolder.</div>';
   }
   html+='</div>';
   if(suggestedNew.length){
-    html+='<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">Optional New Suggestion</div>';
+    let newLabel=existing.length?'Optional New Suggestion':'Suggested New Subfolder';
+    html+=`<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">${newLabel}</div>`;
     html+=suggestedNew.map((p,i)=>`<div style="margin-top:5px"><span class="recBadgeNew">New</span>${esc(p)} <button class="smallbtn" onclick="createRecByIndex(${i})">Create &amp; select</button></div>`).join('');
     html+='</div>';
   }

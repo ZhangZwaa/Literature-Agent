@@ -16,6 +16,7 @@ from core.llm_provider import LLMRouter
 from core.local_library import LocalLibrary
 from core.local_store import upsert_paper
 from core.prompt_service import combined as role_prompt_text
+from core.research_card import split_filing_folder_context
 
 
 # ============================================================
@@ -301,45 +302,29 @@ def get_full_card_instruction():
 
 
 def get_filing_roots():
-    """Current user-facing names for Research/Methods/Review local library roles."""
-    fallback = {"research": "01_Research", "methods": "02_Methods", "review": "03_Review"}
+    """Return non-Inbox depth-1 top-level root names (parent roots only)."""
+    fallback = ["01_Research", "02_Methods", "03_Review", "04_Projects"]
     try:
-        colls = {c["collection_key"]: c for c in library.list_collections()}
-        rmap = library.get_role_map()
-        out = []
-        for role in ("research", "methods", "review"):
-            k = rmap.get(role)
-            row = colls.get(k) if k else None
-            out.append(str(row.get("name") or fallback[role]) if row else fallback[role])
-        return out
+        ctx = split_filing_folder_context(
+            library.collection_catalog(),
+            inbox_key=library.get_inbox_key(),
+        )
+        return ctx["roots"] or fallback
     except Exception:
-        return [fallback[r] for r in ("research", "methods", "review")]
+        return fallback
 
 
 def get_existing_filing_paths(max_paths=120):
-    """Return existing user filing folder paths excluding Inbox and its descendants."""
+    """Return existing depth >= 2 filing subfolder paths excluding Inbox and its descendants."""
     try:
-        catalog = library.collection_catalog()
-        inbox_key = library.get_inbox_key()
-        excluded = {inbox_key} if inbox_key else set()
-        # Exclude any subfolders nested under Inbox.
-        changed = True
-        while changed:
-            changed = False
-            for row in catalog:
-                if row.get("parent") in excluded and row["key"] not in excluded:
-                    excluded.add(row["key"])
-                    changed = True
-        paths = []
-        for row in catalog:
-            if row["key"] in excluded or row["key"] == "__unfiled__":
-                continue
-            if str(row.get("role") or "").strip().lower() == "inbox":
-                continue
-            paths.append(str(row["path"]))
-        return paths[:max_paths]
+        ctx = split_filing_folder_context(
+            library.collection_catalog(),
+            inbox_key=library.get_inbox_key(),
+            max_subfolders=max_paths,
+        )
+        return ctx["subfolders"]
     except Exception:
-        return get_filing_roots()
+        return []
 
 
 def build_prompt(title, doi, paper_text):
@@ -347,7 +332,7 @@ def build_prompt(title, doi, paper_text):
     filing_roots = get_filing_roots()
     filing_roots_text = "\n".join(f"- {name}" for name in filing_roots)
     existing_paths = get_existing_filing_paths()
-    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else filing_roots_text
+    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else "- (none yet)"
     language_rule = {
         "english": "Write the entire output in English only.",
         "chinese": "Write the entire output in Chinese, preserving standard English scientific terms where useful.",
@@ -397,15 +382,18 @@ Second line: 3-6 core methodology/technology terms separated by " · "
 Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence
 Do not include rationales here.
 
+[Keywords]
+5-8 English scientific keywords, comma-separated, regardless of output language.
+
 [Recommended Collection]
-Prioritize reusing existing folders so the library does not fragment into one-paper-per-folder.
-CURRENT ALLOWED ROOTS (never recommend a 04_Projects root):
+Prioritize reusing existing subfolders so the library does not fragment into one-paper-per-folder, while always filing into a subcategory (depth >= 2).
+ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targets by themselves; prefer Research / Methods / Review over 04_Projects unless clearly project-specific):
 {filing_roots_text}
-CURRENT EXISTING FOLDERS (excluding 00_Inbox):
+EXISTING SUBFOLDERS (depth >= 2, excluding 00_Inbox — the ONLY valid choices for Existing Folder):
 {existing_paths_text}
 Output EXACTLY two lines:
-Existing Folder: <Choose 1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from CURRENT EXISTING FOLDERS above. Write NONE if no existing folder fits reasonably well.>
-New Folder Suggestion: <Write NONE if an existing folder fits well. Suggest at most ONE broader reusable topic-level path under an existing root (e.g. 01_Research -> Broad Topic) ONLY when genuinely needed. Never invent narrow single-paper-specific folder names.>
+Existing Folder: <Choose 0-1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above. If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
+New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose ONE reusable, topic-level subcategory under the best Allowed Top-Level Root (depth >= 2, e.g. 03_Review -> LLM_Agents), not a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest ONE cleaner reusable topic-level subfolder if genuinely helpful; otherwise write NONE.>
 
 [Problem]
 In one compact paragraph, explain the concrete scientific/technical problem, why it matters, and what limitation in prior work motivates this paper. Usually 2-4 sentences.
@@ -421,9 +409,6 @@ In one or two compact paragraphs, explain what happened and whether the approach
 
 [Reproducibility]
 One compact line: Data: ... | Code: ... | Software/Repository: ... | Supplement: ...
-
-[Keywords]
-5-8 English scientific keywords, comma-separated, regardless of output language.
 
 [My Notes]
 Why useful to me:
@@ -441,7 +426,7 @@ def build_abstract_prompt(title, doi, abstract):
         "bilingual": "Write concise English first, then concise Chinese for each substantive section."
     }[language]
     roots = "\n".join(f"- {x}" for x in filing_roots)
-    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else roots
+    existing_paths_text = "\n".join(f"- {p}" for p in existing_paths) if existing_paths else "- (none yet)"
     return f"""
 You are a rigorous scientific literature analyst. Create an ABSTRACT-BASED Research Card using ONLY the title, DOI and abstract below.
 
@@ -472,15 +457,18 @@ RESEARCH CARD
 [Quick Meta]
 At most THREE short lines. First line: Paper Type | Research Area | Evidence: Abstract-only. Second line: 3-6 core methodology/technology terms separated by " · ". Third line: Citation: up to three roles from Background / Methods / Supporting Evidence / Contrasting Evidence / Benchmark / Discussion / Technical Reference / Clinical Evidence.
 
+[Keywords]
+5-8 English scientific keywords, comma-separated.
+
 [Recommended Collection]
-Prioritize reusing existing folders. Never recommend a 04_Projects root.
-CURRENT ALLOWED ROOTS:
+Prioritize reusing existing subfolders so the library does not fragment into one-paper-per-folder, while always filing into a subcategory (depth >= 2).
+ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targets by themselves; prefer Research / Methods / Review over 04_Projects unless clearly project-specific):
 {roots}
-CURRENT EXISTING FOLDERS (excluding 00_Inbox):
+EXISTING SUBFOLDERS (depth >= 2, excluding 00_Inbox — the ONLY valid choices for Existing Folder):
 {existing_paths_text}
 Output EXACTLY two lines:
-Existing Folder: <Choose 1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from CURRENT EXISTING FOLDERS above. Write NONE if no existing folder fits reasonably well.>
-New Folder Suggestion: <Write NONE if an existing folder fits well. Suggest at most ONE broader reusable topic-level path under an existing root ONLY when genuinely needed. Never invent narrow single-paper-specific folder names.>
+Existing Folder: <Choose 0-1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above. If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
+New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose ONE reusable, topic-level subcategory under the best Allowed Top-Level Root (depth >= 2, e.g. 03_Review -> LLM_Agents), not a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest ONE cleaner reusable topic-level subfolder if genuinely helpful; otherwise write NONE.>
 
 [Problem]
 What problem or question the abstract says the paper addresses. 1 compact paragraph.
@@ -496,9 +484,6 @@ Only limitations explicitly stated in the abstract. Otherwise write "Not stated 
 
 [Reproducibility]
 Only data/code/software/repository information explicitly stated in the abstract. Otherwise write "Not stated in abstract."
-
-[Keywords]
-5-8 English scientific keywords, comma-separated.
 
 [My Notes]
 Why useful to me:
