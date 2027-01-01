@@ -1,7 +1,11 @@
 
 function ensurePaperExpandButton(){let a=document.getElementById('paperActions');if(!a||document.getElementById('paperExpandBtn'))return;let b=document.createElement('button');b.id='paperExpandBtn';b.className='secondary smallbtn';b.textContent='Expand';b.title='Expand Paper / Research Card';b.onclick=togglePaperReadingMode;a.appendChild(b)}
-function togglePaperReadingMode(){let on=document.body.classList.toggle('paper-reading-mode');let b=document.getElementById('paperExpandBtn');if(b)b.textContent=on?'Collapse':'Expand';if(on)document.addEventListener('keydown',paperReadingEsc);else document.removeEventListener('keydown',paperReadingEsc)}
-function paperReadingEsc(e){if(e.key==='Escape'&&document.body.classList.contains('paper-reading-mode'))togglePaperReadingMode()}
+function exitLibraryExpandMode(){if(!document.body.classList.contains('library-expanded-mode'))return;document.body.classList.remove('library-expanded-mode');let b=document.getElementById('libraryExpandBtn');if(b)b.textContent='Expand';document.removeEventListener('keydown',libraryExpandEsc)}
+function exitPaperReadingMode(){if(!document.body.classList.contains('paper-reading-mode'))return;document.body.classList.remove('paper-reading-mode');let b=document.getElementById('paperExpandBtn');if(b)b.textContent='Expand';document.removeEventListener('keydown',paperReadingEsc)}
+function togglePaperReadingMode(){let turningOn=!document.body.classList.contains('paper-reading-mode');if(turningOn)exitLibraryExpandMode();let on=document.body.classList.toggle('paper-reading-mode');let b=document.getElementById('paperExpandBtn');if(b)b.textContent=on?'Collapse':'Expand';if(on)document.addEventListener('keydown',paperReadingEsc);else document.removeEventListener('keydown',paperReadingEsc)}
+function toggleLibraryExpandMode(){let turningOn=!document.body.classList.contains('library-expanded-mode');if(turningOn)exitPaperReadingMode();let on=document.body.classList.toggle('library-expanded-mode');let b=document.getElementById('libraryExpandBtn');if(b)b.textContent=on?'Collapse':'Expand';if(on)document.addEventListener('keydown',libraryExpandEsc);else document.removeEventListener('keydown',libraryExpandEsc)}
+function paperReadingEsc(e){if(e.key==='Escape'&&document.body.classList.contains('paper-reading-mode'))exitPaperReadingMode()}
+function libraryExpandEsc(e){if(e.key!=='Escape'||!document.body.classList.contains('library-expanded-mode'))return;let tag=((e.target||{}).tagName||'').toUpperCase();if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;exitLibraryExpandMode()}
 /* Library tree, Paper View, filing, PDF recovery, Related and Needs Attention. */
 let libraryItemsMap={};
 function _getFilterState(){
@@ -63,18 +67,54 @@ function clearLibraryFilter(){
   if(q)q.value='';if(t)t.value='';if(s)s.value='all';
   renderLibrary();
 }
-function libraryFolder(n,depth=0,forceOpen=false){let open=forceOpen||libOpen.has(n.key);let has=(n.children||[]).length||(n.items||[]).length;let kids='';if(open){kids+=(n.items||[]).map(p=>`<div class="paperline ${selectedKey===p.key?'selected':''}"><input class="librarySelect" type="checkbox" ${librarySelected.has(p.key)?'checked':''} onclick="event.stopPropagation()" onchange="toggleLibrarySelected('${p.key}',this.checked)"><span class="paperTitle" onclick="selectItem('${p.key}',this)">📄 ${esc(p.title)}</span><span class="${p.summarized?'ok':(p.has_pdf?'warn':'err')}">●</span></div>`).join('');kids+=(n.children||[]).map(c=>libraryFolder(c,depth+1,forceOpen)).join('')}return `<div><div class="folderline"><span class="twisty" onclick="toggleLib('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="folder" onclick="toggleLib('${n.key}')">📁 ${esc(n.name)}</span></div>${open?`<div class="children">${kids}</div>`:''}</div>`}
+let libNewFolderParent=null;
+function startLibNewFolder(k,e){
+  if(e)e.stopPropagation();
+  libNewFolderParent=k;
+  libOpen.add(k);
+  renderLibrary();
+  setTimeout(()=>{let i=document.getElementById('libNewFolderInput');if(i){i.focus();i.select()}},0);
+}
+function libNewFolderKey(e,k){
+  if(e.key==='Enter'){e.preventDefault();commitLibNewFolder(k)}
+  else if(e.key==='Escape'){e.stopPropagation();cancelLibNewFolder()}
+}
+function cancelLibNewFolder(){if(libNewFolderParent){libNewFolderParent=null;renderLibrary()}}
+function cancelLibNewFolderLater(){setTimeout(()=>{if(libNewFolderParent){libNewFolderParent=null;renderLibrary()}},180)}
+async function commitLibNewFolder(parentKey){
+  let i=document.getElementById('libNewFolderInput');if(!i)return;
+  let name=i.value.trim();if(!name){showToast('Enter a subfolder name.','warn');return}
+  libNewFolderParent=null;
+  try{
+    let r=await api('/collections/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parent_key:parentKey})});
+    libOpen.add(parentKey);
+    await refreshTrees();
+    showToast(r.message||('Created subfolder: '+name),'ok');
+  }catch(e){showToast('Could not create subfolder: '+e.message,'err');renderLibrary()}
+}
+function libraryFolder(n,depth=0,forceOpen=false){
+  let open=forceOpen||libOpen.has(n.key);
+  let has=(n.children||[]).length||(n.items||[]).length;
+  let plusBtn=n.key==='__unfiled__'?'':`<button type="button" class="plus" title="New subfolder" onclick="startLibNewFolder('${n.key}',event)">+</button>`;
+  let inline=libNewFolderParent===n.key?`<div class="newfolder libnewfolder">📁 <input id="libNewFolderInput" placeholder="Subfolder name" onkeydown="libNewFolderKey(event,'${n.key}')" onblur="cancelLibNewFolderLater()"><button type="button" class="smallbtn" onmousedown="event.preventDefault()" onclick="commitLibNewFolder('${n.key}')">Create</button><button type="button" class="secondary smallbtn" onmousedown="event.preventDefault()" onclick="cancelLibNewFolder()">Cancel</button></div>`:'';
+  let kids='';
+  if(open){
+    kids+=(n.items||[]).map(p=>`<div class="paperline ${selectedKey===p.key?'selected':''}"><input class="librarySelect" type="checkbox" ${librarySelected.has(p.key)?'checked':''} onclick="event.stopPropagation()" onchange="toggleLibrarySelected('${p.key}',this.checked)"><span class="paperTitle" onclick="selectItem('${p.key}',this)">📄 ${esc(p.title)}</span><span class="${p.summarized?'ok':(p.has_pdf?'warn':'err')}">●</span></div>`).join('');
+    kids+=(n.children||[]).map(c=>libraryFolder(c,depth+1,forceOpen)).join('');
+  }
+  return `<div><div class="folderline"><span class="twisty" onclick="toggleLib('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="folder" onclick="toggleLib('${n.key}')">📁 ${esc(n.name)}</span>${plusBtn}</div>${inline}${open?`<div class="children">${kids}</div>`:''}</div>`;
+}
 function toggleLib(k){libOpen.has(k)?libOpen.delete(k):libOpen.add(k);renderLibrary()}
 function renderLibrary(){
   let st=_getFilterState();
   let view=_filterTreeNodes(treeData,st);
   let sumEl=document.getElementById('libFilterSummary');
   if(sumEl)sumEl.textContent=st.active?`${_countUniqueFiltered(view)} match(es)`:'';
-  libraryTree.innerHTML=view.map(n=>libraryFolder(n,0,st.active)).join('')||(st.active?'<div class="muted" style="padding:8px">No matching papers. Click Reset to show all.</div>':'No folders yet. Click + New Folder to create one.');
+  libraryTree.innerHTML=view.map(n=>libraryFolder(n,0,st.active)).join('')||(st.active?'<div class="muted" style="padding:8px">No matching papers. Click Reset to show all.</div>':'No folders yet.');
 }
 function renameFolderTree(nodes,parts=[]){return nodes.filter(n=>n.key!=='__unfiled__').map(n=>{let p=[...parts,n.name];let safeName=esc(n.name).replaceAll("'","&#39;");let delBtn=n.role==='inbox'?'':`<button class="dangerbtn smallbtn" onclick="deleteFolder('${n.key}','${safeName}')">Delete</button>`;return `<div><div class="locrow"><span class="twisty">${(n.children||[]).length?'⌄':''}</span><span class="locname">📁 ${esc(n.name)} <span class="muted">${esc(p.join(' -> '))}</span></span><span class="folderActions"><button class="secondary smallbtn" onclick="exportFolderBibtex('${n.key}','${safeName}')">Export .bib</button><button class="secondary smallbtn" onclick="renameFolder('${n.key}','${safeName}')">Rename</button>${delBtn}</span></div><div class="locchildren">${renameFolderTree(n.children||[],p)}</div></div>`}).join('')}
 function openRenameManager(){renameTree.innerHTML=renameFolderTree(treeData);renameMsg.textContent='';openModal('renameModal')}
-async function renameFolder(key,oldName){let name=prompt('New folder name:',oldName);if(name===null)return;name=name.trim();if(!name||name===oldName)return;try{renameMsg.textContent='Renaming…';let x=await api('/collections/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,name})});renameMsg.textContent=x.message+' ✓';await waitForCache();await refreshTrees();renameTree.innerHTML=renameFolderTree(treeData)}catch(e){renameMsg.textContent='Error: '+e.message}}
+async function renameFolder(key,oldName){let name=prompt('New folder name:',oldName);if(name===null)return;name=name.trim();if(!name||name===oldName)return;try{renameMsg.textContent='Renaming…';let x=await api('/collections/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,name})});renameMsg.textContent=x.message+' ✓';showToast(x.message||('Renamed to '+name),'ok');await waitForCache();await refreshTrees();renameTree.innerHTML=renameFolderTree(treeData)}catch(e){renameMsg.textContent='Error: '+e.message;showToast('Rename failed: '+e.message,'err')}}
 let missingPdfRows=[],missingPdfSelected=new Set();
 async function openPdfRecovery(){openModal('pdfRecoveryModal');await loadMissingPdfs()}
 async function loadMissingPdfs(){missingPdfList.innerHTML='Loading missing-PDF papers…';pdfRecoveryMsg.textContent='';try{let x=await api('/pdf-recovery/missing');missingPdfRows=x.items||[];missingPdfSelected.clear();renderMissingPdfs()}catch(e){missingPdfList.textContent='Error: '+e.message}}
@@ -100,11 +140,12 @@ function updateMissingCheckboxStates(){
 function toggleMissing(k,on){on?missingPdfSelected.add(k):missingPdfSelected.delete(k);updateMissingCount();updateMissingCheckboxStates()}
 function selectAllMissing(on){missingPdfSelected.clear();document.querySelectorAll('.missingCheck').forEach(c=>{c.checked=on;if(on)missingPdfSelected.add(c.dataset.key)});updateMissingCount();updateMissingCheckboxStates()}
 function updateMissingCount(){pdfSelectedCount.textContent=missingPdfSelected.size+' selected'}
-async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys=[...missingPdfSelected];pdfRecoveryMsg.textContent='Checking legal open-access sources for '+keys.length+' paper(s)…';try{let x=await api('/pdf-recovery/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_keys:keys})});let resultHtml=x.results.map(r=>`${r.ok?'✓':'○'} ${esc(r.title||r.key)} — ${esc(r.message)}`).join('<br>');await refreshCounts();await refreshTrees();let y=await api('/pdf-recovery/missing');missingPdfRows=y.items||[];missingPdfSelected.clear();renderMissingPdfs();pdfRecoveryMsg.innerHTML=resultHtml}catch(e){pdfRecoveryMsg.textContent='Error: '+e.message}}
+async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys=[...missingPdfSelected];pdfRecoveryMsg.textContent='Checking legal open-access sources for '+keys.length+' paper(s)…';try{let x=await api('/pdf-recovery/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_keys:keys})});let foundCount=(x.results||[]).filter(r=>r.ok).length;let resultHtml=x.results.map(r=>`${r.ok?'✓':'○'} ${esc(r.title||r.key)} — ${esc(r.message)}`).join('<br>');await refreshCounts();await refreshTrees();let y=await api('/pdf-recovery/missing');missingPdfRows=y.items||[];missingPdfSelected.clear();renderMissingPdfs();pdfRecoveryMsg.innerHTML=resultHtml;showToast(`PDF recovery finished: ${foundCount}/${keys.length} found`,foundCount?'ok':'info')}catch(e){pdfRecoveryMsg.textContent='Error: '+e.message;showToast('PDF recovery failed: '+e.message,'err')}}
 
-async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';msg.textContent='Local library is initializing. Click Refresh Index.';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){msg.textContent='Local cache error: '+e.message}}
-async function refreshTrees(){let x=await api('/cache');libraryItemsMap=x.items||{};treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));_populateLibFilterTags();renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}if(!x.ready&&x.syncing){msg.textContent='Refreshing local library index…'}}
+async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){}}
+async function refreshTrees(){let x=await api('/cache');libraryItemsMap=x.items||{};treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));_populateLibFilterTags();renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}}
 async function selectItem(k){
+exitLibraryExpandMode();
 selectedKey=k;renderLibrary();
 let title='';for(const root of treeData){const q=[root];while(q.length){const n=q.shift(),hit=(n.items||[]).find(p=>p.key===k);if(hit){title=hit.title;break}q.push(...(n.children||[]))}if(title)break}
 selectedTitleText=title||'Selected paper';locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;
@@ -117,8 +158,8 @@ function paperAuthorsHtml(authors){
   return shown.map(esc).join(' · ')+more;
 }
 function paperTagsHtml(tags){let a=(tags||[]).map(x=>typeof x==='string'?x:(x.tag||'')).filter(Boolean);return `<div class="paperTags">${a.map(t=>`<span class="paperTag">${esc(t)} <button title="Remove tag" onclick='removePaperTag(${JSON.stringify(t)})'>×</button></span>`).join('')}<button class="secondary smallbtn" onclick="addPaperTag()">+ Tag</button></div>`}
-async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});await selectItem(selectedKey)}catch(e){alert('Could not add tag: '+e.message)}}
-async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});await selectItem(selectedKey)}catch(e){alert('Could not remove tag: '+e.message)}}
+async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});showToast('Added tag: '+t.trim(),'ok');await selectItem(selectedKey)}catch(e){showToast('Could not add tag: '+e.message,'err')}}
+async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});showToast('Removed tag: '+t,'ok');await selectItem(selectedKey)}catch(e){showToast('Could not remove tag: '+e.message,'err')}}
 
 function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._paperNextAction=na;
 let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':'Research Card'):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
@@ -128,10 +169,10 @@ let nb=document.getElementById('paperNotesBox'),ni=document.getElementById('pape
 if(nb&&ni){nb.style.display='block';ni.value=r.user_notes||'';if(nm)nm.textContent=''}
 let acts=x.activity||[], comps=x.comparisons||[];paperActivity.style.display='block';paperActivity.innerHTML=`<div class="paperSectionTitle">Activity</div>${acts.length?acts.map(a=>`<div class="paperActivityRow">✓ ${esc(a.label)}</div>`).join(''):'<div class="muted">No saved analyses yet.</div>'}${comps.length?`<div class="paperComparisonLinks">${comps.map(q=>`<a onclick="openSavedComparison('${q.id}')">${esc(q.label)}</a>`).join('')}</div>`:''}<div class="paperNext"><b>Next</b> ${esc(na.reason||'')}</div>`;
 let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
-if(c){renderResearchCard(c);showRecommendation(c.recommended_collection||'')}else{inlineCard.innerHTML='<div class="paperNoCard"><b>Research Card</b><br><span class="muted">No Research Card yet.</span></div>';recommend.classList.add('hidden')}
+if(c){renderResearchCard(c);showRecommendation(x.filing_recommendations||null,c.recommended_collection||'')}else{inlineCard.innerHTML='<div class="paperNoCard"><b>Research Card</b><br><span class="muted">No Research Card yet.</span></div>';recommend.classList.add('hidden')}
 }
-async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._paperNextAction||{}).kind;if(a==='find_pdf'){await openPdfRecovery();missingPdfSelected.clear();missingPdfSelected.add(selectedKey);renderMissingPdfs();return}if(a==='file'){openLocation();return}let b=document.getElementById('paperPrimaryBtn'),old=b.textContent,keyAtStart=selectedKey;b.disabled=true;b.textContent='Working…';paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting…</div>';try{let endpoint=a==='analyze_abstract'?'/process/abstract':'/process/manual';let force=(a==='ready'||a==='upgrade');let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Analysis started')+'</div>';await waitForManualJob(r.item_key||keyAtStart);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart)}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Analysis failed: '+esc(e.message)+'</div>'}finally{b.disabled=false;if(b.textContent==='Working…')b.textContent=old}}
-async function waitForManualJob(k){let seen=false,lastStage='';for(let i=0;i<420;i++){await new Promise(r=>setTimeout(r,500));let s=await api('/status');if(s.stage_message&&s.stage_message!==lastStage){lastStage=s.stage_message;paperActivity.style.display='block';paperActivity.innerHTML='<div class=\"paperSectionTitle\">Activity</div><div class=\"paperActivityRow\">⏳ '+esc(s.stage_message)+'</div>'}if(s.running){seen=true;continue}if(seen||s.finished_at){if(s.last_error)throw Error(s.last_error);return}}throw Error('Analysis status polling timed out')}
+async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._paperNextAction||{}).kind;if(a==='find_pdf'){await openPdfRecovery();missingPdfSelected.clear();missingPdfSelected.add(selectedKey);renderMissingPdfs();return}if(a==='file'){openLocation();return}let b=document.getElementById('paperPrimaryBtn'),old=b.textContent,keyAtStart=selectedKey;b.disabled=true;b.textContent='Working…';paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting…</div>';try{let endpoint=a==='analyze_abstract'?'/process/abstract':'/process/manual';let force=(a==='ready'||a==='upgrade');let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Analysis started')+'</div>';let finStatus=await waitForManualJob(r.item_key||keyAtStart);if(finStatus&&finStatus.finished_at)markJobToastHandled(finStatus.finished_at);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart);showToast((finStatus&&finStatus.last_result)||'Paper analysis complete','ok')}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Analysis failed: '+esc(e.message)+'</div>';showToast('Analysis failed: '+e.message,'err')}finally{b.disabled=false;if(b.textContent==='Working…')b.textContent=old}}
+async function waitForManualJob(k){let seen=false,lastStage='';for(let i=0;i<420;i++){await new Promise(r=>setTimeout(r,500));let s=await api('/status');if(s.stage_message&&s.stage_message!==lastStage){lastStage=s.stage_message;paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(s.stage_message)+'</div>'}if(s.running){seen=true;continue}if(seen||s.finished_at){if(s.last_error){markJobToastHandled(s.finished_at);throw Error(s.last_error)}return s}}throw Error('Analysis status polling timed out')}
 function openCard(){if(!selectedKey)return;openModal('cardModal')}
 async function renderResearchCard(c){
   const section=(title,body)=>body?`<div class="rcSection"><h3><strong>${esc(title)}</strong></h3><div class="body">${mathEsc(body)}</div></div>`:'';
@@ -160,14 +201,14 @@ async function renderResearchCard(c){
   inlineCard.scrollTop=0;
 }
 async function openLocation(){if(!selectedKey)return;await loadLocations();openModal('locationModal')}
-function locFolder(n,depth=0){let open=locOpen.has(n.key);let has=(n.children||[]).length;let inline=newFolderParent===n.key?`<div class="newfolder">📁 <input id="newFolderInput" value="New folder" onkeydown="newFolderKey(event,'${n.key}')" onblur="cancelNewFolderLater()"><button class="smallbtn" onclick="commitNewFolder('${n.key}')">Create</button></div>`:'';let kids=open?(n.children||[]).map(c=>locFolder(c,depth+1)).join(''):'';return `<div><div class="locrow"><input type="checkbox" ${locationSet.has(n.key)?'checked':''} onchange="toggleLocation('${n.key}',this.checked)"><span class="twisty" onclick="toggleLoc('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="locname" onclick="toggleLoc('${n.key}')">📁 ${esc(n.name)}</span><button class="locplus" title="New subfolder" onclick="startNewFolder('${n.key}',event)">+</button></div>${inline}${open?`<div class="locchildren">${kids}</div>`:''}</div>`}
+function locFolder(n,depth=0){let open=locOpen.has(n.key);let has=(n.children||[]).length;let inline=newFolderParent===n.key?`<div class="newfolder">📁 <input id="newFolderInput" value="New folder" onkeydown="newFolderKey(event,'${n.key}')" onblur="cancelNewFolderLater()"><button class="smallbtn" onmousedown="event.preventDefault()" onclick="commitNewFolder('${n.key}')">Create</button></div>`:'';let kids=open?(n.children||[]).map(c=>locFolder(c,depth+1)).join(''):'';return `<div><div class="locrow"><input type="checkbox" ${locationSet.has(n.key)?'checked':''} onchange="toggleLocation('${n.key}',this.checked)"><span class="twisty" onclick="toggleLoc('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="locname" onclick="toggleLoc('${n.key}')">📁 ${esc(n.name)}</span><button class="locplus" title="New subfolder" onclick="startNewFolder('${n.key}',event)">+</button></div>${inline}${open?`<div class="locchildren">${kids}</div>`:''}</div>`}
 function renderLocation(){locationTree.innerHTML=`<div class="locrow"><span class="twisty">⌄</span><span class="locname" style="font-weight:650">💻 My Library</span></div><div class="locchildren">${treeData.map(n=>locFolder(n)).join('')}</div>`;if(newFolderParent){setTimeout(()=>{let i=document.getElementById('newFolderInput');if(i){i.focus();i.select()}},0)}}
 function toggleLoc(k){locOpen.has(k)?locOpen.delete(k):locOpen.add(k);renderLocation()}
 function toggleLocation(k,v){v?locationSet.add(k):locationSet.delete(k)}
 function startNewFolder(k,e){e.stopPropagation();newFolderParent=k;locOpen.add(k);renderLocation()}
 function newFolderKey(e,k){if(e.key==='Enter'){e.preventDefault();commitNewFolder(k)}else if(e.key==='Escape'){newFolderParent=null;renderLocation()}}
 function cancelNewFolderLater(){setTimeout(()=>{if(newFolderParent){newFolderParent=null;renderLocation()}},180)}
-async function commitNewFolder(parentKey){let i=document.getElementById('newFolderInput');if(!i)return;let name=i.value.trim();if(!name)return;newFolderParent=null;try{let r=await api('/collections/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parent_key:parentKey})});filingMsg.textContent=r.message;await refreshTrees();locOpen.add(parentKey);await loadLocations()}catch(e){filingMsg.textContent=e.message}}
+async function commitNewFolder(parentKey){let i=document.getElementById('newFolderInput');if(!i)return;let name=i.value.trim();if(!name)return;newFolderParent=null;try{let r=await api('/collections/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parent_key:parentKey})});filingMsg.textContent=r.message;showToast(r.message||('Created folder: '+name),'ok');await refreshTrees();locOpen.add(parentKey);await loadLocations()}catch(e){filingMsg.textContent=e.message;showToast('Could not create folder: '+e.message,'err')}}
 function norm(p){return String(p||'').replaceAll('→','->').replaceAll('/','->').split('->').map(x=>x.trim()).filter(Boolean).join(' -> ')}
 function recommendationPaths(raw){
   let t=String(raw||'').replaceAll('→','->').trim();
@@ -184,17 +225,43 @@ function resolveRecommendationRoot(path){
   if(roots.length===1){parts[0]=roots[0].name;return parts.join(' -> ')}
   return path;
 }
-function showRecommendation(raw){
-  let original=recommendationPaths(raw),paths=original.map(resolveRecommendationRoot);if(!paths.length){recommend.classList.add('hidden');return}
+function showRecommendation(recData,rawFallback=''){
+  let existing=[],suggestedNew=[];
+  if(recData&&typeof recData==='object'&&(Array.isArray(recData.existing)||Array.isArray(recData.suggested_new))){
+    existing=recData.existing||[];
+    suggestedNew=recData.suggested_new||[];
+  }else{
+    let raw=typeof recData==='string'?recData:rawFallback;
+    let paths=recommendationPaths(raw).map(resolveRecommendationRoot);
+    for(const p of paths){
+      let ex=collectionRows.find(x=>x.path.toLowerCase()===p.toLowerCase());
+      if(ex)existing.push({key:ex.key,path:ex.path});
+      else if(!/^(?:none|n\/a|na|-)$/i.test(p))suggestedNew.push(p);
+    }
+  }
+  if(!existing.length&&!suggestedNew.length){recommend.classList.add('hidden');return}
   recommend.classList.remove('hidden');
-  recommend.innerHTML='<b>★ AI recommendations</b><br>'+paths.map((p,i)=>{let ex=collectionRows.find(x=>x.path===p),migrated=p!==original[i];return ex?`<div style="margin-top:7px">${esc(p)} ${migrated?'<span class="muted">(renamed root)</span> ':''}<span class="ok">(existing)</span> <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`:`<div style="margin-top:7px">${esc(p)} ${migrated?'<span class="muted">(renamed root)</span> ':''}<span class="warn">(doesn't exist)</span> <button class="smallbtn" onclick="createRecByIndex(${i})">Create & select</button></div>`}).join('');
-  window._recPaths=paths;
+  window._recNewPaths=suggestedNew.slice();
+  let html='<b>★ AI Filing Recommendations</b>';
+  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Folder</div>';
+  if(existing.length){
+    html+=existing.map(ex=>`<div style="margin-top:5px"><span class="recBadgeExisting">Existing</span>${esc(ex.path)} <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`).join('');
+  }else{
+    html+='<div class="muted" style="margin-top:3px">No closely matching existing folder.</div>';
+  }
+  html+='</div>';
+  if(suggestedNew.length){
+    html+='<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">Optional New Suggestion</div>';
+    html+=suggestedNew.map((p,i)=>`<div style="margin-top:5px"><span class="recBadgeNew">New</span>${esc(p)} <button class="smallbtn" onclick="createRecByIndex(${i})">Create &amp; select</button></div>`).join('');
+    html+='</div>';
+  }
+  recommend.innerHTML=html;
 }
-function createRecByIndex(i){let p=(window._recPaths||[])[i];if(p)createRec(p)}
+function createRecByIndex(i){let p=(window._recNewPaths||[])[i];if(p)createRec(p)}
 function addRec(k){locationSet.add(k);renderLocation();filingMsg.textContent='Selected. Click Save locations.'}
-async function createRec(p){try{filingMsg.textContent='Creating folder…';let r=await api('/collections/create-path',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p})});if(!r.key)throw Error('Folder was created but no collection key was returned');await refreshTrees();locationSet.add(r.key);treeData.forEach(n=>locOpen.add(n.key));renderLocation();filingMsg.textContent=(r.message||'Folder ready')+' · selected. Click Save locations.'}catch(e){filingMsg.textContent='Error: '+e.message}}
+async function createRec(p){try{filingMsg.textContent='Creating folder…';let r=await api('/collections/create-path',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p})});if(!r.key)throw Error('Folder was created but no collection key was returned');await refreshTrees();locationSet.add(r.key);treeData.forEach(n=>locOpen.add(n.key));renderLocation();filingMsg.textContent=(r.message||'Folder ready')+' · selected. Click Save locations.';showToast(r.message||('Created folder: '+p),'ok')}catch(e){filingMsg.textContent='Error: '+e.message;showToast('Could not create folder: '+e.message,'err')}}
 async function loadLocations(){let x=await api('/item/'+selectedKey+'/locations');locationSet=new Set(x.collection_keys||[]);removeInbox.checked=false;removeInboxWrap.style.display=x.in_inbox?'block':'none';treeData.forEach(n=>locOpen.add(n.key));renderLocation()}
-async function applyFiling(){if(!selectedKey)return;try{filingMsg.textContent='Saving…';let r=await api('/filing',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:selectedKey,collection_keys:[...locationSet],remove_inbox:removeInbox.checked})});filingMsg.textContent=r.message;closeModal('locationModal');await refreshTrees();await refreshCounts();if(selectedKey)await selectItem(selectedKey)}catch(e){filingMsg.textContent=e.message}}
+async function applyFiling(){if(!selectedKey)return;try{filingMsg.textContent='Saving…';let r=await api('/filing',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:selectedKey,collection_keys:[...locationSet],remove_inbox:removeInbox.checked})});filingMsg.textContent=r.message;closeModal('locationModal');await refreshTrees();await refreshCounts();if(selectedKey)await selectItem(selectedKey);showToast(r.message||'Paper locations updated','ok')}catch(e){filingMsg.textContent=e.message;showToast('Filing failed: '+e.message,'err')}}
 async function reanalyzeSelected(){if(!selectedKey)return;let b=document.getElementById('reanalyzeBtn');let old=b.textContent;b.disabled=true;b.textContent='Analyzing… ⏳';try{let r=await api('/process',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:selectedKey,force:true})});msg.textContent=r.message;await waitForJob(selectedKey);await refreshCounts();await refreshTrees();await selectItem(selectedKey)}catch(e){msg.textContent=e.message}finally{b.disabled=false;b.textContent=old}}
 async function waitForJob(k){for(let i=0;i<240;i++){await new Promise(r=>setTimeout(r,1000));let s=await api('/status');if(!s.running){if(s.last_error)throw Error(s.last_error);return}}throw Error('Analysis timed out')}
 async function waitForCache(){for(let i=0;i<120;i++){await new Promise(r=>setTimeout(r,500));let x=await api('/cache');if(!x.syncing)return}}
@@ -262,11 +329,13 @@ async function submitUploadPdfs(){
     let r=await fetch('/library/upload-pdf',{method:'POST',body:fd});
     let x=await r.json();
     if(!r.ok||x.ok===false)throw Error(x.message||x.error||('HTTP '+r.status));
-    if(m)m.textContent=x.message||'Uploaded';
+    let warn=(x.warnings||[])[0]||'';
+    if(m)m.textContent=warn?((x.message||'Uploaded')+' · '+warn):(x.message||'Uploaded');
     inp.value='';
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    showToast(warn?((x.message||'Uploaded')+' · '+warn):(x.message||'PDF uploaded'),warn?'warn':'ok');
     if((x.results||[]).length===1&&x.results[0].item_key){closeModal('addPaperModal');await selectItem(x.results[0].item_key)}
-  }catch(e){if(m)m.textContent='Error: '+e.message}
+  }catch(e){if(m)m.textContent='Error: '+e.message;showToast('PDF upload failed: '+e.message,'err')}
 }
 async function submitAddByIdentifier(){
   let inp=document.getElementById('addIdInput'),m=document.getElementById('addPaperMsg');
@@ -280,8 +349,9 @@ async function submitAddByIdentifier(){
     if(m)m.textContent=x.message||'Added';
     if(inp)inp.value='';
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    showToast(x.message||'Paper added','ok');
     if(x.item_key){closeModal('addPaperModal');await selectItem(x.item_key)}
-  }catch(e){if(m)m.textContent='Error: '+e.message}
+  }catch(e){if(m)m.textContent='Error: '+e.message;showToast('Add paper failed: '+e.message,'err')}
 }
 async function submitAddManual(){
   let m=document.getElementById('addPaperMsg');
@@ -310,8 +380,9 @@ async function submitAddManual(){
     if(m)m.textContent=x.message||'Added';
     ['addManTitle','addManAuthors','addManYear','addManJournal','addManDoi','addManArxiv','addManPmid','addManUrl','addManAbstract','addManTags'].forEach(id=>{let el=document.getElementById(id);if(el)el.value=''});
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    showToast(x.message||'Paper created','ok');
     if(x.item_key){closeModal('addPaperModal');await selectItem(x.item_key)}
-  }catch(e){if(m)m.textContent='Error: '+e.message}
+  }catch(e){if(m)m.textContent='Error: '+e.message;showToast('Create failed: '+e.message,'err')}
 }
 async function createTopLevelFolder(){
   let name=prompt('New top-level folder name:');
@@ -320,11 +391,12 @@ async function createTopLevelFolder(){
   if(!name)return;
   try{
     let x=await api('/collections/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parent_key:null})});
-    msg.textContent=x.message||'Folder created';
+    if(typeof msg!=='undefined'&&msg)msg.textContent='';
     await refreshTrees();
     let rt=document.getElementById('renameTree');
     if(rt&&document.getElementById('renameModal').style.display==='flex'){rt.innerHTML=renameFolderTree(treeData);let rm=document.getElementById('renameMsg');if(rm)rm.textContent=x.message||''}
-  }catch(e){alert('Could not create folder: '+e.message)}
+    showToast(x.message||'Folder created','ok');
+  }catch(e){showToast('Could not create folder: '+e.message,'err')}
 }
 async function deleteFolder(key,name){
   if(!confirm(`Delete folder "${name}" and any subfolders?\n\nPapers will NOT be deleted. Any paper left without a folder will be moved to Inbox.`))return;
@@ -335,7 +407,8 @@ async function deleteFolder(key,name){
     if(rm)rm.textContent=x.message||'Deleted';
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
     let rt=document.getElementById('renameTree');if(rt)rt.innerHTML=renameFolderTree(treeData);
-  }catch(e){if(rm)rm.textContent='Error: '+e.message;else alert(e.message)}
+    showToast(x.message||'Folder deleted','ok');
+  }catch(e){if(rm)rm.textContent='Error: '+e.message;showToast('Delete folder failed: '+e.message,'err')}
 }
 function openCurrentPaperPdf(){
   if(!selectedKey)return;
@@ -346,20 +419,97 @@ function triggerUploadPaperPdf(){
   let inp=document.getElementById('paperPdfFileInput');
   if(inp){inp.value='';inp.click()}
 }
+let pendingPdfMismatch=null;
+function _mismatchMetaHtml(obj){
+  const rows=[
+    ['Title',obj.title||'Untitled'],
+    ['Year',obj.year||'—'],
+    ['DOI',obj.doi||'—'],
+    ['arXiv',obj.arxiv_id||'—'],
+    ['PMID',obj.pmid||'—'],
+  ];
+  if(obj.filename)rows.push(['File',obj.filename]);
+  if(obj.page_count)rows.push(['Pages',String(obj.page_count)]);
+  return rows.map(([k,v])=>`<div><b>${esc(k)}:</b> ${esc(v)}</div>`).join('');
+}
+function openPdfMismatchModal(data){
+  pendingPdfMismatch=data;
+  const rEl=document.getElementById('mismatchReason');
+  const cEl=document.getElementById('mismatchCurrentBody');
+  const dEl=document.getElementById('mismatchDetectedBody');
+  const bEl=document.getElementById('mismatchMatchedBanner');
+  const aBtn=document.getElementById('mismatchAttachBtn');
+  const mEl=document.getElementById('mismatchMsg');
+  if(rEl)rEl.textContent=data.reason||'Uploaded PDF does not appear to match the current paper.';
+  if(cEl)cEl.innerHTML=_mismatchMetaHtml(data.current_paper||{});
+  if(dEl)dEl.innerHTML=_mismatchMetaHtml(data.detected_pdf||{});
+  if(mEl)mEl.textContent='';
+  const mp=data.matched_paper||null;
+  if(mp&&mp.key){
+    if(bEl){
+      bEl.style.display='block';
+      bEl.innerHTML=`<b>Match found in library:</b> ${esc(mp.title||'Untitled')}${mp.year?' ('+esc(mp.year)+')':''} · ${mp.has_pdf?'already has PDF':'missing PDF'}`;
+    }
+    if(aBtn)aBtn.style.display='inline-block';
+  }else{
+    if(bEl){bEl.style.display='none';bEl.textContent=''}
+    if(aBtn)aBtn.style.display='none';
+  }
+  openModal('pdfMismatchModal');
+}
+async function resolvePdfMismatch(action){
+  if(!pendingPdfMismatch){closeModal('pdfMismatchModal');return}
+  const data=pendingPdfMismatch;
+  const targetKey=(data.current_paper||{}).key||selectedKey;
+  const mEl=document.getElementById('mismatchMsg');
+  if(action==='cancel'){
+    pendingPdfMismatch=null;
+    closeModal('pdfMismatchModal');
+    try{await fetch('/item/'+encodeURIComponent(targetKey)+'/pdf/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({upload_token:data.upload_token,action:'cancel'})})}catch(_){}
+    if(paperActivity)paperActivity.style.display='block';
+    showToast('PDF upload cancelled','info');
+    return;
+  }
+  if(mEl)mEl.textContent='Applying action…';
+  try{
+    const payload={upload_token:data.upload_token,action};
+    if(action==='attach_matched'&&data.matched_paper&&data.matched_paper.key){
+      payload.matched_item_key=data.matched_paper.key;
+    }
+    const x=await api('/item/'+encodeURIComponent(targetKey)+'/pdf/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    pendingPdfMismatch=null;
+    closeModal('pdfMismatchModal');
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    const nextKey=x.item_key||targetKey;
+    if(nextKey)await selectItem(nextKey);
+    const warn=x.metadata_warning||'';
+    showToast(warn?((x.message||'Done')+' · '+warn):(x.message||'PDF updated'),warn?'warn':'ok');
+  }catch(e){
+    if(mEl)mEl.textContent='Error: '+e.message;
+    showToast('Action failed: '+e.message,'err');
+  }
+}
 async function uploadPaperPdfFile(inp){
   if(!selectedKey||!inp||!inp.files||!inp.files.length)return;
   let key=selectedKey,fd=new FormData();
   fd.append('file',inp.files[0]);
   paperActivity.style.display='block';
-  paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">Uploading PDF...</div>';
+  paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">Checking and uploading PDF...</div>';
   try{
     let r=await fetch('/item/'+encodeURIComponent(key)+'/pdf',{method:'POST',body:fd});
     let x=await r.json();
+    if(r.status===409&&x.mismatch){
+      paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="warn">PDF mismatch detected — awaiting confirmation.</div>';
+      openPdfMismatchModal(x);
+      return;
+    }
     if(!r.ok||x.ok===false)throw Error(x.message||x.error||('HTTP '+r.status));
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
     if(selectedKey===key)await selectItem(key);
+    showToast(x.message||'PDF attached','ok');
   }catch(e){
     paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">PDF upload failed: '+esc(e.message)+'</div>';
+    showToast('PDF upload failed: '+e.message,'err');
   }finally{inp.value=''}
 }
 async function openEditPaperModal(){
@@ -380,7 +530,7 @@ async function openEditPaperModal(){
     document.getElementById('editAbstract').value=r.abstract||'';
     document.getElementById('editNotes').value=r.user_notes||'';
     openModal('editPaperModal');
-  }catch(e){alert('Could not load paper details: '+e.message)}
+  }catch(e){showToast('Could not load paper details: '+e.message,'err')}
 }
 async function submitEditPaper(){
   if(!selectedKey)return;
@@ -407,7 +557,8 @@ async function submitEditPaper(){
     closeModal('editPaperModal');
     await refreshCounts();await refreshTrees();
     if(selectedKey===key)await selectItem(key);
-  }catch(e){if(m)m.textContent='Error: '+e.message}
+    showToast('Paper metadata saved','ok');
+  }catch(e){if(m)m.textContent='Error: '+e.message;showToast('Save failed: '+e.message,'err')}
 }
 async function deleteCurrentPaper(){
   if(!selectedKey)return;
@@ -425,15 +576,16 @@ async function deleteCurrentPaper(){
     paperActivity.style.display='none';
     inlineCard.innerHTML='';
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
-  }catch(e){alert('Could not delete paper: '+e.message)}
+    showToast('Paper deleted','ok');
+  }catch(e){showToast('Could not delete paper: '+e.message,'err')}
 }
 async function syncLocalMirror(){
-  msg.textContent='Syncing mirrored category tree...';
   try{
     let x=await api('/library/mirror/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    msg.textContent=x.message||'Mirror synced';
+    if(typeof msg!=='undefined'&&msg)msg.textContent='';
+    showToast(x.message||'Mirror synced','ok');
   }catch(e){
-    msg.textContent='Mirror sync failed: '+e.message;
+    showToast('Mirror sync failed: '+e.message,'err');
   }
 }
 
@@ -457,7 +609,8 @@ async function submitImportBib(){
     if(m)m.textContent=x.message||'Imported';
     inp.value='';
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
-  }catch(e){if(m)m.textContent='Error: '+e.message}
+    showToast(x.message||'References imported',(x.errors&&x.errors.length)?'warn':'ok');
+  }catch(e){if(m)m.textContent='Error: '+e.message;showToast('Import failed: '+e.message,'err')}
 }
 async function copyCurrentPaperBibtex(){
   if(!selectedKey)return;
@@ -467,11 +620,13 @@ async function copyCurrentPaperBibtex(){
     if(!text)throw Error('Empty BibTeX output');
     try{
       await navigator.clipboard.writeText(text);
-      msg.textContent='BibTeX copied to clipboard';
+      if(typeof msg!=='undefined'&&msg)msg.textContent='';
+      showToast('BibTeX copied to clipboard','ok');
     }catch(_){
       window.prompt('Copy BibTeX:',text);
+      showToast('BibTeX ready to copy','info');
     }
-  }catch(e){alert('Could not export BibTeX: '+e.message)}
+  }catch(e){showToast('Could not export BibTeX: '+e.message,'err')}
 }
 async function _downloadLibraryExport(payload,fallbackName){
   let r=await fetch('/library/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -492,28 +647,30 @@ async function _downloadLibraryExport(payload,fallbackName){
 }
 async function exportSelectedBibtex(){
   let keys=[...librarySelected];
-  if(!keys.length){msg.textContent='Select at least one paper first.';return}
+  if(!keys.length){showToast('Select at least one paper first.','warn');return}
   try{
     let fname=await _downloadLibraryExport({format:'bibtex',item_keys:keys},'selected_papers.bib');
-    msg.textContent=`Exported ${keys.length} paper(s) to ${fname}`;
-  }catch(e){msg.textContent='Export failed: '+e.message}
+    if(typeof msg!=='undefined'&&msg)msg.textContent='';
+    showToast(`Exported ${keys.length} paper(s) to ${fname}`,'ok');
+  }catch(e){showToast('Export failed: '+e.message,'err')}
 }
 async function exportLibraryBibtex(){
   try{
     let fname=await _downloadLibraryExport({format:'bibtex'},'literature_library.bib');
-    msg.textContent=`Exported library to ${fname}`;
-  }catch(e){msg.textContent='Export failed: '+e.message}
+    if(typeof msg!=='undefined'&&msg)msg.textContent='';
+    showToast(`Exported library to ${fname}`,'ok');
+  }catch(e){showToast('Export failed: '+e.message,'err')}
 }
 async function exportFolderBibtex(key,name){
   try{
     let fname=await _downloadLibraryExport({format:'bibtex',collection_key:key,include_subcollections:true},(name||'folder')+'.bib');
     let rm=document.getElementById('renameMsg');
     if(rm)rm.textContent=`Exported "${name}" to ${fname}`;
-    else msg.textContent=`Exported "${name}" to ${fname}`;
+    showToast(`Exported "${name}" to ${fname}`,'ok');
   }catch(e){
     let rm=document.getElementById('renameMsg');
     if(rm)rm.textContent='Export failed: '+e.message;
-    else alert('Export failed: '+e.message);
+    showToast('Export failed: '+e.message,'err');
   }
 }
 async function savePaperNotes(){
@@ -525,5 +682,6 @@ async function savePaperNotes(){
     await api('/item/'+encodeURIComponent(key)+'/notes',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_notes:notes})});
     if(libraryItemsMap[key])libraryItemsMap[key].user_notes=notes;
     if(nm)nm.textContent='Saved ✓';
-  }catch(e){if(nm)nm.textContent='Save failed: '+e.message}
+    showToast('Notes saved','ok');
+  }catch(e){if(nm)nm.textContent='Save failed: '+e.message;showToast('Save notes failed: '+e.message,'err')}
 }

@@ -1,5 +1,6 @@
 """Local-first SQLite literature library backend."""
 
+import difflib
 import hashlib
 import html
 import json
@@ -421,96 +422,273 @@ def _fetch_europe_pmc(query):
         return None
 
 
-def extract_pdf_metadata(pdf_path, fallback_filename=None, online_lookup=True):
-    """Extract DOI/arXiv/title from the first two PDF pages and optionally enrich online."""
+_TITLE_STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "for", "and", "or", "to", "with", "by", "from",
+    "via", "using", "toward", "towards", "based", "into", "over", "under", "between",
+    "study", "analysis", "approach", "method", "methods", "new", "novel",
+}
+
+
+def _significant_tokens(text):
+    norm = normalize_title(text)
+    return [t for t in norm.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS]
+
+
+def title_similarity_score(title_a, title_b):
+    """Compute a conservative title similarity score in [0.0, 1.0]."""
+    na = normalize_title(title_a)
+    nb = normalize_title(title_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    seq = difflib.SequenceMatcher(None, na, nb).ratio()
+    ta = set(_significant_tokens(title_a))
+    tb = set(_significant_tokens(title_b))
+    if not ta or not tb:
+        return round(seq, 4)
+    dice = (2.0 * len(ta & tb)) / (len(ta) + len(tb))
+    overlap = len(ta & tb) / min(len(ta), len(tb))
+    return round(max(seq, dice, 0.85 * overlap if min(len(ta), len(tb)) >= 3 else 0.0), 4)
+
+
+def title_matches_pdf_text(candidate_title, first_page_text, fallback_title=""):
+    """Verify whether a candidate title matches a PDF's extracted page-1 text/title."""
+    cand_tokens = _significant_tokens(candidate_title)
+    page_norm = normalize_title(first_page_text)
+    fb_score = title_similarity_score(candidate_title, fallback_title) if fallback_title else 0.0
+
+    if not page_norm or len(page_norm) < 12:
+        if fallback_title and cand_tokens:
+            return (fb_score >= 0.55, fb_score)
+        return (True, 1.0)
+
+    if not cand_tokens:
+        return (fb_score >= 0.55, fb_score)
+
+    # Localized top-of-page match so scattered citation words cannot impersonate the paper title.
+    head_norm = normalize_title(str(first_page_text or "")[:1500])
+    head_tokens = head_norm.split()
+
+    # Substring check for short exact titles.
+    cand_norm = normalize_title(candidate_title)
+    if cand_norm and len(cand_norm) >= 12 and cand_norm in head_norm:
+        return (True, max(fb_score, 0.95))
+
+    cand_set = set(cand_tokens)
+    win_size = max(len(cand_tokens) * 3, 12)
+    if len(head_tokens) <= win_size:
+        best_hits = len(cand_set & set(head_tokens))
+    else:
+        best_hits = 0
+        for i in range(0, len(head_tokens) - win_size + 1):
+            hits = len(cand_set & set(head_tokens[i : i + win_size]))
+            if hits > best_hits:
+                best_hits = hits
+                if best_hits == len(cand_set):
+                    break
+
+    coverage = (best_hits / len(cand_set)) if cand_set else 0.0
+    score = max(fb_score, coverage * 0.9)
+    matched = (fb_score >= 0.62) or (coverage >= 0.75 and best_hits >= min(2, len(cand_set)))
+    return (matched, round(score, 4))
+
+
+def inspect_pdf_document(pdf_path, fallback_filename=None, injected_text=None, injected_info=None):
+    """Inspect pages 1-2 of a PDF safely (context-managed PyMuPDF) and extract identifiers/title."""
     path = Path(pdf_path)
-    meta = {
-        "title": "",
-        "authors": [],
-        "year": "",
-        "published": "",
-        "journal": "",
-        "doi": "",
-        "pmid": "",
-        "arxiv_id": "",
-        "url": "",
-        "abstract": "",
-        "page_count": 0,
-    }
+    page_count = 0
+    first_page_text = ""
     first_pages_text = ""
     pdf_info = {}
-    try:
-        import pymupdf
 
-        doc = pymupdf.open(str(path))
-        meta["page_count"] = len(doc)
-        pdf_info = doc.metadata or {}
-        chunks = []
-        for idx in range(min(2, len(doc))):
-            chunks.append(doc[idx].get_text("text") or "")
-        first_pages_text = "\n".join(chunks)
-        doc.close()
-    except Exception:
-        pass
+    if injected_text is not None:
+        if isinstance(injected_text, (list, tuple)):
+            first_page_text = str(injected_text[0] if injected_text else "")
+            first_pages_text = "\n".join(str(p) for p in injected_text[:2])
+            page_count = len(injected_text)
+        else:
+            first_page_text = str(injected_text)
+            first_pages_text = first_page_text
+            page_count = 1
+        pdf_info = dict(injected_info or {})
+    else:
+        try:
+            import pymupdf
 
-    # Extract identifiers from PDF metadata and first two pages.
-    blob = " ".join(
+            with pymupdf.open(str(path)) as doc:
+                page_count = len(doc)
+                pdf_info = dict(doc.metadata or {})
+                chunks = []
+                for idx in range(min(2, len(doc))):
+                    chunks.append(doc[idx].get_text("text") or "")
+                first_page_text = chunks[0] if chunks else ""
+                first_pages_text = "\n".join(chunks)
+        except Exception:
+            pass
+
+    # Prioritize metadata and top of page 1 before scanning page 2 so cited DOIs do not preempt.
+    priority_blob = " ".join(
         [
             str(pdf_info.get("subject") or ""),
             str(pdf_info.get("keywords") or ""),
-            first_pages_text[:12000],
+            first_page_text[:2500],
         ]
     )
-    doi_match = re.search(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", blob)
-    if doi_match:
-        meta["doi"] = normalize_doi(doi_match.group(1))
+    full_blob = priority_blob + "\n" + first_pages_text[:12000]
+
+    candidate_dois = []
+    for raw_doi in re.findall(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", priority_blob):
+        nd = normalize_doi(raw_doi)
+        if nd and nd not in candidate_dois:
+            candidate_dois.append(nd)
+    for raw_doi in re.findall(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", full_blob):
+        nd = normalize_doi(raw_doi)
+        if nd and nd not in candidate_dois:
+            candidate_dois.append(nd)
+
+    doi = candidate_dois[0] if candidate_dois else ""
     arxiv_match = re.search(
         r"arxiv(?:\.org/(?:abs|pdf)/|:\s*)([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)",
-        blob,
+        priority_blob,
+        re.I,
+    ) or re.search(
+        r"arxiv(?:\.org/(?:abs|pdf)/|:\s*)([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)",
+        full_blob,
         re.I,
     )
-    if arxiv_match:
-        meta["arxiv_id"] = normalize_arxiv(arxiv_match.group(1))
+    arxiv_id = normalize_arxiv(arxiv_match.group(1)) if arxiv_match else ""
 
-    # Candidate title from PDF metadata or top lines.
+    pmid_match = re.search(r"\bPMID\s*[:=]?\s*(\d{4,10})\b", priority_blob, re.I) or re.search(
+        r"\bPMID\s*[:=]?\s*(\d{4,10})\b", full_blob, re.I
+    )
+    pmid = normalize_pmid(pmid_match.group(1)) if pmid_match else ""
+
+    # Candidate title from PDF metadata or top lines of page 1.
+    detected_title = ""
     raw_title = str(pdf_info.get("title") or "").strip()
     if raw_title and len(raw_title) >= 8 and not raw_title.lower().endswith(".pdf") and "untitled" not in raw_title.lower():
-        meta["title"] = raw_title
-    elif first_pages_text:
-        for line in first_pages_text.splitlines():
+        detected_title = raw_title
+    elif first_page_text or first_pages_text:
+        for line in (first_page_text or first_pages_text).splitlines():
             clean = re.sub(r"\s+", " ", line).strip()
-            if 15 <= len(clean) <= 220 and not re.match(r"^(?:doi|http|arxiv|page\s+\d+|volume|journal|copyright|issn)", clean, re.I):
-                meta["title"] = clean
+            if 15 <= len(clean) <= 220 and not re.match(
+                r"^(?:doi|http|arxiv|pmid|page\s+\d+|volume|journal|copyright|issn|received|accepted|published)",
+                clean,
+                re.I,
+            ):
+                detected_title = clean
                 break
 
-    if not meta["title"]:
+    if not detected_title:
         stem = Path(fallback_filename or path.name).stem
-        meta["title"] = re.sub(r"[_]+", " ", stem).strip() or "Untitled"
+        detected_title = re.sub(r"[_]+", " ", stem).strip() or "Untitled"
 
-    if pdf_info.get("author") and not meta["authors"]:
-        meta["authors"] = normalize_authors(str(pdf_info.get("author")))
+    authors = normalize_authors(str(pdf_info.get("author"))) if pdf_info.get("author") else []
+    return {
+        "title": detected_title,
+        "detected_title": detected_title,
+        "authors": authors,
+        "doi": doi,
+        "candidate_dois": candidate_dois,
+        "arxiv_id": arxiv_id,
+        "pmid": pmid,
+        "page_count": page_count,
+        "first_page_text": first_page_text,
+        "first_pages_text": first_pages_text,
+        "filename": Path(fallback_filename or path.name).name,
+    }
+
+
+def extract_pdf_metadata(
+    pdf_path,
+    fallback_filename=None,
+    online_lookup=True,
+    fetcher=None,
+    enricher=None,
+    injected_text=None,
+    injected_info=None,
+):
+    """Extract DOI/arXiv/PMID/title from pages 1-2 with stray-DOI cross-check."""
+    inspected = inspect_pdf_document(
+        pdf_path,
+        fallback_filename=fallback_filename,
+        injected_text=injected_text,
+        injected_info=injected_info,
+    )
+    meta = {
+        "title": inspected["detected_title"],
+        "authors": list(inspected["authors"]),
+        "year": "",
+        "published": "",
+        "journal": "",
+        "doi": inspected["doi"],
+        "pmid": inspected["pmid"],
+        "arxiv_id": inspected["arxiv_id"],
+        "url": "",
+        "abstract": "",
+        "page_count": inspected["page_count"],
+        "metadata_warning": "",
+    }
 
     if online_lookup:
-        found = None
-        if meta["doi"] or meta["arxiv_id"]:
-            found = fetch_metadata_by_identifier(doi=meta["doi"], arxiv_id=meta["arxiv_id"])
-        if not found and meta["title"] and len(meta["title"]) >= 12:
-            try:
-                from .metadata_enrichment import enrich_metadata
+        lookup_fn = fetcher if callable(fetcher) else fetch_metadata_by_identifier
 
-                enriched = enrich_metadata(meta["title"], meta["doi"])
+        def _enrich_fn(t, d):
+            if callable(enricher):
+                return enricher(t, d)
+            from .metadata_enrichment import enrich_metadata
+            return enrich_metadata(t, d)
+
+        found = None
+        first_page_text = inspected["first_page_text"]
+        detected_title = inspected["detected_title"]
+        has_text = len(normalize_title(first_page_text)) >= 20
+
+        if meta["doi"] or meta["arxiv_id"] or meta["pmid"]:
+            cand = lookup_fn(doi=meta["doi"], arxiv_id=meta["arxiv_id"], pmid=meta["pmid"])
+            if cand and cand.get("title") and has_text:
+                ok_match, _ = title_matches_pdf_text(cand["title"], first_page_text, detected_title)
+                if not ok_match:
+                    bad_id = meta["doi"] or meta["arxiv_id"] or meta["pmid"]
+                    meta["metadata_warning"] = (
+                        f"Ignored mismatched identifier ({bad_id}) from PDF; fell back to title lookup."
+                    )
+                    meta["doi"] = ""
+                    meta["arxiv_id"] = ""
+                    meta["pmid"] = ""
+                    cand = None
+            found = cand
+
+        if not found and detected_title and len(detected_title) >= 12:
+            try:
+                enriched = _enrich_fn(detected_title, "")
+                cand = None
                 if enriched and enriched.get("doi"):
-                    found = fetch_metadata_by_identifier(doi=enriched["doi"])
-                    if found and not found.get("abstract") and enriched.get("abstract"):
-                        found["abstract"] = enriched["abstract"]
-                elif enriched:
-                    found = {
+                    cand = lookup_fn(doi=enriched["doi"])
+                    if cand and not cand.get("abstract") and enriched.get("abstract"):
+                        cand["abstract"] = enriched["abstract"]
+                elif enriched and enriched.get("title"):
+                    cand = {
+                        "title": enriched.get("title") or "",
                         "doi": normalize_doi(enriched.get("doi") or ""),
                         "pmid": normalize_pmid(enriched.get("pmid") or ""),
                         "abstract": enriched.get("abstract") or "",
                     }
+                elif enriched:
+                    cand = {
+                        "doi": normalize_doi(enriched.get("doi") or ""),
+                        "pmid": normalize_pmid(enriched.get("pmid") or ""),
+                        "abstract": enriched.get("abstract") or "",
+                    }
+                if cand and cand.get("title") and has_text:
+                    ok_match, _ = title_matches_pdf_text(cand["title"], first_page_text, detected_title)
+                    if not ok_match:
+                        cand = None
+                found = cand
             except Exception:
                 pass
+
         if found:
             for k in ("title", "authors", "year", "published", "journal", "doi", "pmid", "arxiv_id", "url", "abstract"):
                 val = found.get(k)
@@ -519,6 +697,101 @@ def extract_pdf_metadata(pdf_path, fallback_filename=None, online_lookup=True):
                 elif val and (not meta.get(k) or k in ("title", "journal", "published", "year", "abstract")):
                     meta[k] = val
     return meta
+
+
+def check_pdf_match_for_item(item, inspected, library=None):
+    """Compare an uploaded PDF's extracted metadata against the target library item.
+
+    Returns {mismatch, reason, similarity, matched_paper}.
+    """
+    target_key = str(item.get("key") or item.get("item_key") or "").strip()
+    id_checks = (
+        ("doi", "DOI", normalize_doi),
+        ("arxiv_id", "arXiv ID", normalize_arxiv),
+        ("pmid", "PMID", normalize_pmid),
+    )
+    mismatch = False
+    reason = ""
+    similarity = 1.0
+    id_matched = False
+
+    for field, label, norm_fn in id_checks:
+        t_val = norm_fn(item.get(field) or "")
+        p_val = norm_fn(inspected.get(field) or "")
+        if t_val and p_val:
+            if t_val == p_val:
+                id_matched = True
+            else:
+                mismatch = True
+                reason = f"{label} mismatch: paper has {t_val}, PDF has {p_val}."
+                similarity = 0.0
+                break
+
+    if not mismatch and not id_matched:
+        fp_text = str(inspected.get("first_page_text") or "")
+        if len(normalize_title(fp_text)) >= 40:
+            ok_match, score = title_matches_pdf_text(
+                item.get("title") or "",
+                fp_text,
+                inspected.get("detected_title") or "",
+            )
+            similarity = score
+            if not ok_match:
+                mismatch = True
+                reason = f"Title mismatch (similarity {int(round(score * 100))}%)."
+
+    matched_paper = None
+    if mismatch and library is not None:
+        p_doi = normalize_doi(inspected.get("doi") or "")
+        p_arxiv = normalize_arxiv(inspected.get("arxiv_id") or "")
+        p_pmid = normalize_pmid(inspected.get("pmid") or "")
+        fp_text = str(inspected.get("first_page_text") or "")
+        det_title = str(inspected.get("detected_title") or "")
+        det_norm = normalize_title(det_title)
+        best_row = None
+        best_rank = (-1.0, -1)
+        with library._conn() as c:
+            rows = c.execute("SELECT item_key, title, year, doi, arxiv_id, pmid FROM items").fetchall()
+            att_keys = {
+                r["item_key"] for r in c.execute("SELECT DISTINCT item_key FROM attachments").fetchall()
+            }
+        for r in rows:
+            ik = r["item_key"]
+            if ik == target_key:
+                continue
+            has_pdf = ik in att_keys
+            rank = None
+            if (
+                (p_doi and normalize_doi(r["doi"] or "") == p_doi)
+                or (p_arxiv and normalize_arxiv(r["arxiv_id"] or "") == p_arxiv)
+                or (p_pmid and normalize_pmid(r["pmid"] or "") == p_pmid)
+            ):
+                rank = (2.0, 0 if has_pdf else 1)
+            else:
+                ok_m, sc = title_matches_pdf_text(r["title"] or "", fp_text, det_title)
+                if not ok_m and det_norm and len(det_norm) >= 12 and normalize_title(r["title"] or "") == det_norm:
+                    ok_m, sc = True, 0.95
+                if ok_m and sc >= 0.65:
+                    rank = (round(sc, 2), 0 if has_pdf else 1)
+            if rank is not None and rank > best_rank:
+                best_rank = rank
+                best_row = {
+                    "key": ik,
+                    "title": r["title"] or "Untitled",
+                    "year": r["year"] or "",
+                    "doi": r["doi"] or "",
+                    "arxiv_id": r["arxiv_id"] or "",
+                    "pmid": r["pmid"] or "",
+                    "has_pdf": has_pdf,
+                }
+        matched_paper = best_row
+
+    return {
+        "mismatch": mismatch,
+        "reason": reason,
+        "similarity": round(float(similarity), 4),
+        "matched_paper": matched_paper,
+    }
 
 
 def _sha256_file(path):
@@ -1285,9 +1558,8 @@ class LocalLibrary:
         try:
             import pymupdf
 
-            doc = pymupdf.open(str(dest))
-            page_count = len(doc)
-            doc.close()
+            with pymupdf.open(str(dest)) as doc:
+                page_count = len(doc)
         except Exception:
             page_count = 0
 
@@ -1332,7 +1604,7 @@ class LocalLibrary:
     def get_primary_pdf(self, item_key):
         with self._conn() as c:
             rows = c.execute(
-                "SELECT attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at FROM attachments WHERE item_key=? ORDER BY created_at DESC",
+                "SELECT attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at FROM attachments WHERE item_key=? ORDER BY created_at DESC, rowid DESC",
                 (str(item_key or ""),),
             ).fetchall()
         for r in rows:
@@ -1533,14 +1805,18 @@ class LocalLibrary:
         except Exception:
             pass
 
+        staged_root = (self.base_dir / "data" / "staged_uploads").resolve()
         seen_src = set()
         used_names = set()
         pdf_count = 0
         pdf_bytes = 0
         for src_path in candidates:
             try:
-                key = str(src_path.resolve())
+                resolved_src = src_path.resolve()
+                key = str(resolved_src)
             except OSError:
+                continue
+            if resolved_src.is_relative_to(staged_root):
                 continue
             if key in seen_src:
                 continue

@@ -46,7 +46,24 @@ function stripPriority(v){return String(v||'').replace(/\s*\|\s*Priority\s*:\s*[
 
 function closeModal(id){document.getElementById(id).style.display='none'}
 function openModal(id){document.getElementById(id).style.display='flex'}
-async function refreshStatus(){try{let s=await api('/status');online.textContent='Service Online';const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';model.textContent='Model: '+(s.model||'Not configured')+rm;let ve=document.getElementById('appVersion');if(ve){ve.textContent='v'+(s.version||'')}else{let h=document.querySelector('.top h1, h1');if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}}task.textContent=(s.running?'Running: '+s.mode:'Idle')+(s.last_result?' · Last: '+s.last_result:'')+(s.last_error?' · Error: '+s.last_error:'')}catch(e){online.textContent='Offline'}}
+let _toastTimer=null,_jobSeenInit=false,_jobWasRunning=false,_lastNotifiedFinishedAt='';
+function showToast(message,type='info'){
+  const el=document.getElementById('toastBanner'),tx=document.getElementById('toastText');
+  if(!el||!tx)return;
+  const text=String(message||'').trim();if(!text)return;
+  if(_toastTimer){clearTimeout(_toastTimer);_toastTimer=null}
+  tx.textContent=text;
+  el.className='toastBanner toast-'+(type==='ok'||type==='err'||type==='warn'?type:'info');
+  el.style.display='flex';
+  _toastTimer=setTimeout(()=>dismissToast(),5000);
+}
+function dismissToast(){
+  const el=document.getElementById('toastBanner');
+  if(_toastTimer){clearTimeout(_toastTimer);_toastTimer=null}
+  if(el)el.style.display='none';
+}
+function markJobToastHandled(finishedAt){if(finishedAt)_lastNotifiedFinishedAt=String(finishedAt)}
+async function refreshStatus(){try{let s=await api('/status');online.textContent='Service Online';const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';model.textContent='Model: '+(s.model||'Not configured')+rm;let ve=document.getElementById('appVersion');if(ve){ve.textContent='v'+(s.version||'')}else{let h=document.querySelector('.top h1, h1');if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}}task.textContent=(s.running?'Running: '+s.mode:'Idle')+(s.last_result?' · Last: '+s.last_result:'')+(s.last_error?' · Error: '+s.last_error:'');if(!_jobSeenInit){_jobSeenInit=true;_jobWasRunning=!!s.running;_lastNotifiedFinishedAt=String(s.finished_at||'')}else{if(_jobWasRunning&&!s.running){const fin=String(s.finished_at||'');if(!fin||fin!==_lastNotifiedFinishedAt){_lastNotifiedFinishedAt=fin;showToast(s.last_error?('Job failed: '+s.last_error):(s.last_result||'Background job finished'),s.last_error?'err':'ok')}}_jobWasRunning=!!s.running}}catch(e){online.textContent='Offline'}}
 async function refreshSettings(){}
 async function saveSettings(){}
 async function refreshUsage(){const el=document.getElementById('usage');if(!el)return;try{let u=await api('/usage'),M=n=>(Number(n||0)/1e6).toFixed(3);el.textContent=`Today: ${u.today.calls} calls | in ${M(u.today.input_tokens)} M | out ${M(u.today.output_tokens)} M | total ${M(u.today.total_tokens)} M\nThis month: ${u.month.calls} calls | in ${M(u.month.input_tokens)} M | out ${M(u.month.output_tokens)} M | total ${M(u.month.total_tokens)} M\nLocal records: ${u.indexed_papers}`}catch(e){el.textContent=e.message}}

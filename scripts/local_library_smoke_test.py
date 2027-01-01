@@ -399,12 +399,268 @@ def run():
             mirror.sync(stale_settings, force=True)
             assert not (item1_dirs_n[0] / "notes.md").exists(), "notes.md should be pruned when user_notes are cleared"
 
+            # 16. Stage 3 Scenario A: PDF mismatch guard + resolve flows (offline injected text).
+            from core.local_library import (
+                inspect_pdf_document,
+                extract_pdf_metadata,
+                check_pdf_match_for_item,
+            )
+
+            target_item, _ = lib.add_item(
+                {
+                    "title": "Alpha Protein Folding Benchmark",
+                    "year": "2024",
+                    "doi": "10.1000/alpha.target.001",
+                    "abstract": "Original target paper.",
+                },
+                collection_keys=[inbox_key],
+                source_origin="manual",
+                settings=stale_settings,
+            )
+            orig_pdf = tmp_path / "orig_alpha.pdf"
+            orig_pdf.write_bytes(_MINIMAL_PDF)
+            orig_att = lib.attach_pdf(target_item["key"], orig_pdf, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+
+            other_with_pdf, _ = lib.add_item(
+                {
+                    "title": "Beta Diffusion Model for Molecules",
+                    "year": "2025",
+                    "doi": "10.1000/beta.match.002",
+                },
+                collection_keys=[inbox_key],
+                source_origin="manual",
+                settings=stale_settings,
+            )
+            other_pdf = tmp_path / "beta_existing.pdf"
+            other_pdf.write_bytes(_MINIMAL_PDF + b"existing")
+            lib.attach_pdf(other_with_pdf["key"], other_pdf, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+
+            other_no_pdf, _ = lib.add_item(
+                {
+                    "title": "Gamma Graph Transformer for Genomics",
+                    "year": "2025",
+                },
+                collection_keys=[inbox_key],
+                source_origin="manual",
+                settings=stale_settings,
+            )
+
+            # Tie-breaker duplicate without PDF for title-similarity match test.
+            other_no_pdf_twin, _ = lib.add_item(
+                {
+                    "title": "Gamma Graph Transformer for Genomics",
+                    "year": "2025",
+                },
+                collection_keys=[inbox_key],
+                source_origin="manual",
+                deduplicate=False,
+                settings=stale_settings,
+            )
+
+            mismatch_pdf_bytes = _MINIMAL_PDF + b"replacement-beta"
+            mismatch_pdf = tmp_path / "wrong_beta.pdf"
+            mismatch_pdf.write_bytes(mismatch_pdf_bytes)
+
+            insp_doi_conflict = inspect_pdf_document(
+                mismatch_pdf,
+                fallback_filename="wrong_beta.pdf",
+                injected_text="Beta Diffusion Model for Molecules\nDOI: 10.1000/beta.match.002\nAbstract: We study molecular diffusion.",
+                injected_info={"title": "Beta Diffusion Model for Molecules"},
+            )
+            chk_doi = check_pdf_match_for_item(lib.get_item(target_item["key"]), insp_doi_conflict, library=lib)
+            assert chk_doi["mismatch"] is True and "DOI mismatch" in chk_doi["reason"]
+            assert chk_doi["matched_paper"] and chk_doi["matched_paper"]["key"] == other_with_pdf["key"]
+
+            # Exact DOI match must pass guard.
+            insp_doi_ok = inspect_pdf_document(
+                orig_pdf,
+                fallback_filename="orig_alpha.pdf",
+                injected_text="Alpha Protein Folding Benchmark\nDOI: 10.1000/alpha.target.001\n",
+                injected_info={"title": "Alpha Protein Folding Benchmark"},
+            )
+            chk_ok = check_pdf_match_for_item(lib.get_item(target_item["key"]), insp_doi_ok, library=lib)
+            assert chk_ok["mismatch"] is False
+
+            # Low title similarity (no IDs) must flag mismatch and locate PDF-less match.
+            insp_title_conflict = inspect_pdf_document(
+                mismatch_pdf,
+                fallback_filename="gamma.pdf",
+                injected_text="Gamma Graph Transformer for Genomics\nWe propose a graph transformer architecture for genomic sequences and variant calling.",
+                injected_info={"title": "Gamma Graph Transformer for Genomics"},
+            )
+            chk_title = check_pdf_match_for_item(lib.get_item(target_item["key"]), insp_title_conflict, library=lib)
+            assert chk_title["mismatch"] is True and "Title mismatch" in chk_title["reason"]
+            assert chk_title["matched_paper"] and chk_title["matched_paper"]["key"] in (other_no_pdf["key"], other_no_pdf_twin["key"])
+            assert chk_title["matched_paper"]["has_pdf"] is False
+
+            # Tie-breaker: when one matching title already has a PDF and another does not, prefer has_pdf=False.
+            gamma_pdf_dup = tmp_path / "gamma_dup.pdf"
+            gamma_pdf_dup.write_bytes(_MINIMAL_PDF + b"gamma-dup")
+            lib.attach_pdf(other_no_pdf["key"], gamma_pdf_dup, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+            chk_tie = check_pdf_match_for_item(lib.get_item(target_item["key"]), insp_title_conflict, library=lib)
+            assert chk_tie["matched_paper"] and chk_tie["matched_paper"]["key"] == other_no_pdf_twin["key"]
+            assert chk_tie["matched_paper"]["has_pdf"] is False
+
+            # Resolve flow: import_new leaves target untouched.
+            new_from_mismatch, _ = lib.add_item(
+                {"title": "Delta Imported Separately", "year": "2026"},
+                source_origin="pdf_upload",
+                settings=stale_settings,
+            )
+            lib.attach_pdf(new_from_mismatch["key"], mismatch_pdf, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+            assert lib.get_primary_pdf(target_item["key"])["sha256"] == orig_att["sha256"]
+            assert lib.get_item(new_from_mismatch["key"])["has_pdf"] is True
+
+            # Resolve flow: attach_matched attaches to matched paper, target still untouched.
+            lib.attach_pdf(other_no_pdf_twin["key"], mismatch_pdf, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+            assert lib.get_item(other_no_pdf_twin["key"])["has_pdf"] is True
+            assert lib.get_primary_pdf(target_item["key"])["sha256"] == orig_att["sha256"]
+
+            # Resolve flow: force_replace overrides target PDF.
+            forced_pdf = tmp_path / "forced_alpha.pdf"
+            forced_pdf.write_bytes(_MINIMAL_PDF + b"forced-override")
+            forced_att = lib.attach_pdf(target_item["key"], forced_pdf, source="upload", storage_dir=pdf_dir, settings=stale_settings)
+            assert forced_att["sha256"] != orig_att["sha256"]
+            assert lib.get_primary_pdf(target_item["key"])["sha256"] == forced_att["sha256"]
+
+            # 17. Stage 3 Scenario B: + Add Paper stray-DOI rejection and fallback.
+            def _mock_fetcher(doi="", arxiv_id="", pmid=""):
+                if doi == "10.9999/stray.ref.001":
+                    return {"title": "Unrelated Quantum Chemistry Study", "doi": doi, "year": "2020"}
+                if doi == "10.1109/cvpr.2016.90":
+                    return {"title": "Deep Residual Learning for Image Recognition", "doi": doi, "year": "2016"}
+                return None
+
+            def _mock_enricher(title, doi):
+                if "residual learning" in title.lower():
+                    return {"title": "Deep Residual Learning for Image Recognition", "doi": "10.1109/cvpr.2016.90"}
+                return None
+
+            meta_fixed = extract_pdf_metadata(
+                mismatch_pdf,
+                fallback_filename="resnet.pdf",
+                online_lookup=True,
+                fetcher=_mock_fetcher,
+                enricher=_mock_enricher,
+                injected_text=(
+                    "Deep Residual Learning for Image Recognition\n"
+                    "See also prior work 10.9999/stray.ref.001 for unrelated chemistry background.\n"
+                    "Deeper neural networks are more difficult to train."
+                ),
+                injected_info={"title": "Deep Residual Learning for Image Recognition"},
+            )
+            assert meta_fixed["doi"] == "10.1109/cvpr.2016.90", f"Expected fallback DOI, got {meta_fixed}"
+            assert "10.9999/stray.ref.001" in meta_fixed["metadata_warning"]
+            assert "Ignored mismatched identifier" in meta_fixed["metadata_warning"]
+
+            meta_no_enrich = extract_pdf_metadata(
+                mismatch_pdf,
+                fallback_filename="resnet_offline.pdf",
+                online_lookup=True,
+                fetcher=_mock_fetcher,
+                enricher=lambda t, d: None,
+                injected_text=(
+                    "Deep Residual Learning for Image Recognition\n"
+                    "Cited unrelated DOI 10.9999/stray.ref.001 in header footnote.\n"
+                ),
+                injected_info={"title": "Deep Residual Learning for Image Recognition"},
+            )
+            assert meta_no_enrich["doi"] == "", "Stray DOI must be cleared even when title lookup finds nothing"
+            assert meta_no_enrich["title"] == "Deep Residual Learning for Image Recognition"
+            assert meta_no_enrich["metadata_warning"]
+
+            # 18. Backup hygiene: data/staged_uploads/ must be excluded from Backup Now.
+            staged_dir = tmp_path / "data" / "staged_uploads"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            staged_file = staged_dir / "tok12345.pdf"
+            staged_file.write_bytes(_MINIMAL_PDF + b"staged-temp")
+            with conn(db_path) as c:
+                c.execute(
+                    "INSERT INTO attachments (attachment_key, item_key, file_path, filename, sha256, source, page_count, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("STAGED_ATT_TEST", target_item["key"], str(staged_file), "tok12345.pdf", "0" * 64, "staged", 1, "2026-01-01T00:00:00"),
+                )
+            try:
+                b_res_clean = lib.backup_now(settings=b_settings)
+                snap_clean = Path(b_res_clean["snapshot_dir"])
+                copied_names = {p.name for p in (snap_clean / "pdfs").glob("*.pdf")}
+                assert "tok12345.pdf" not in copied_names, "Backup Now must exclude data/staged_uploads/"
+            finally:
+                with conn(db_path) as c:
+                    c.execute("DELETE FROM attachments WHERE attachment_key='STAGED_ATT_TEST'")
+
+            # 19. Smarter AI filing recommendation parsing & validation.
+            from core.research_card import parse_filing_recommendations
+
+            sub_research = lib.create_collection("Transformers", parent_key=roles["research"])
+            catalog = lib.collection_catalog()
+
+            rec_valid = parse_filing_recommendations(
+                "Existing Folder: 01_Research -> Transformers\nNew Folder Suggestion: NONE",
+                existing_catalog=catalog,
+            )
+            assert rec_valid["is_legacy"] is False
+            assert rec_valid["existing"] == [{"key": sub_research["key"], "path": "01_Research -> Transformers"}]
+            assert rec_valid["suggested_new"] == []
+
+            for none_token in ("NONE", "None", "N/A"):
+                rec_none = parse_filing_recommendations(
+                    f"Existing Folder: {none_token}\nNew Folder Suggestion: 02_Methods -> Evaluation",
+                    existing_catalog=catalog,
+                )
+                assert rec_none["existing"] == [], f"Expected empty existing for {none_token!r}, got {rec_none}"
+                assert rec_none["suggested_new"] == ["02_Methods -> Evaluation"]
+
+            rec_hallucinated = parse_filing_recommendations(
+                "Existing Folder: 01_Research -> Nonexistent Niche Topic\nNew Folder Suggestion: 01_Research -> Broad Area",
+                existing_catalog=catalog,
+            )
+            assert rec_hallucinated["existing"] == [], "Hallucinated path must not appear in existing"
+            assert rec_hallucinated["suggested_new"] == ["01_Research -> Broad Area"]
+
+            rec_legacy = parse_filing_recommendations(
+                "01_Research -> Transformers\n02_Methods -> Brand New Method",
+                existing_catalog=catalog,
+            )
+            assert rec_legacy["is_legacy"] is True
+            assert rec_legacy["existing"] == [{"key": sub_research["key"], "path": "01_Research -> Transformers"}]
+            assert rec_legacy["suggested_new"] == ["02_Methods -> Brand New Method"]
+
+            # 20. Ollama num_ctx config persistence, clamping, and request payload forwarding.
+            from core.local_llm import LocalLLM
+
+            ctx_cfg = tmp_path / "local_llm_ctx.json"
+            llm_local = LocalLLM(ctx_cfg)
+            llm_local.save_config({"provider": "ollama", "model": "qwen2.5:14b", "enabled": True, "num_ctx": 32768})
+            reloaded = LocalLLM(ctx_cfg)
+            assert reloaded.public_config()["num_ctx"] == 32768
+
+            llm_local.save_config({"num_ctx": 100})
+            assert LocalLLM(ctx_cfg).public_config()["num_ctx"] == 2048
+            llm_local.save_config({"num_ctx": 999999})
+            assert LocalLLM(ctx_cfg).public_config()["num_ctx"] == 131072
+            llm_local.save_config({"num_ctx": 32768})
+            reloaded = LocalLLM(ctx_cfg)
+
+            captured_payloads = []
+
+            def _fake_request(path, payload=None, method="POST", timeout=None):
+                captured_payloads.append((path, payload))
+                return {"response": "ok"}
+
+            reloaded._request = _fake_request
+            assert reloaded.generate_text("hello world") == "ok"
+            assert reloaded.generate_json("return json") == "ok"
+            assert len(captured_payloads) == 2
+            assert captured_payloads[0][1]["options"]["num_ctx"] == 32768
+            assert captured_payloads[1][1]["options"]["num_ctx"] == 32768
+
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None
 
             # Encourage Windows handle release before TemporaryDirectory cleanup.
-            del mirror, lib, router
+            del mirror, lib, router, llm_local, reloaded
             gc.collect()
     finally:
         if prev_db_env is None:
