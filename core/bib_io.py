@@ -609,7 +609,13 @@ def export_bibtex(items):
     blocks = []
     for item in _items_list(items):
         item_type = str(item.get("item_type") or "journalArticle")
-        bib_type = _ITEM_TO_BIB_TYPE.get(item_type, "article")
+        doc_type = str(item.get("doc_type") or "published").strip().lower()
+        if doc_type == "manuscript":
+            bib_type = "unpublished"
+        elif doc_type == "local_doc":
+            bib_type = "misc"
+        else:
+            bib_type = _ITEM_TO_BIB_TYPE.get(item_type, "article")
         key = _make_citekey(item, used)
         authors = normalize_authors(item.get("authors") or item.get("creators") or [])
         year = extract_year(item.get("year") or item.get("published") or "")
@@ -627,6 +633,10 @@ def export_bibtex(items):
         if journal:
             jfield = "booktitle" if bib_type == "inproceedings" else "journal"
             fields.append((jfield, journal))
+        elif doc_type == "manuscript":
+            fields.append(("note", "Unpublished manuscript"))
+        elif doc_type == "local_doc":
+            fields.append(("note", "Local document"))
         if year:
             fields.append(("year", year))
         if doi:
@@ -657,7 +667,13 @@ def export_ris(items):
     blocks = []
     for item in _items_list(items):
         item_type = str(item.get("item_type") or "journalArticle")
-        ty = _ITEM_TO_RIS_TYPE.get(item_type, "JOUR")
+        doc_type = str(item.get("doc_type") or "published").strip().lower()
+        if doc_type == "manuscript":
+            ty = "UNPB"
+        elif doc_type == "local_doc":
+            ty = "GEN"
+        else:
+            ty = _ITEM_TO_RIS_TYPE.get(item_type, "JOUR")
         lines = [f"TY  - {ty}"]
         title = _bib_escape(item.get("title") or "Untitled")
         lines.append(f"TI  - {title}")

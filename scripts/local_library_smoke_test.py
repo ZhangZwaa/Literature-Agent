@@ -1704,6 +1704,181 @@ def run():
             for route_sig in ("/library/comparison/<cid>", "/library/comparison/<cid>/version/<int:version>", "/library/roadmap/<rid>/version/<int:version>"):
                 assert route_sig in as_txt, f"Missing route in agent_server.py: {route_sig}"
 
+            # 43. v2.4.3 Cross-lingual CJK and mixed CJK+English Find Papers calibration.
+            from core.knowledge_service import find_papers as ks_find_papers
+            cl_cache = {
+                "tree": [],
+                "items": {
+                    "CL_TOP": {"key": "CL_TOP", "title": "Automated Data Curation Pipelines", "year": "2024", "abstract": "Methods for filtering large training corpora.", "has_pdf": True, "collection_keys": []},
+                    "CL_MID": {"key": "CL_MID", "title": "Quality Filtering for Pretraining Datasets", "year": "2023", "abstract": "Data curation and deduplication improve model accuracy.", "has_pdf": True, "collection_keys": []},
+                    "CL_REL_DROP": {"key": "CL_REL_DROP", "title": "Weakly Related Corpus Note", "year": "2022", "abstract": "Minor dataset processing report.", "has_pdf": False, "collection_keys": []},
+                    "CL_LOW": {"key": "CL_LOW", "title": "Unrelated Pump Fault Diagnosis", "year": "2021", "abstract": "Vibration signals in centrifugal pumps.", "has_pdf": True, "collection_keys": []},
+                    "CL_MIX": {"key": "CL_MIX", "title": "SpatialDE: Identifying Spatially Variable Genes", "year": "2018", "abstract": "Gaussian process regression detects spatial expression patterns.", "has_pdf": True, "collection_keys": []},
+                },
+            }
+            cjk_q = "\u6570\u636e\u76d1\u62a4"
+            cl_vecs = {"CL_TOP": 0.71, "CL_MID": 0.62, "CL_REL_DROP": 0.49, "CL_LOW": 0.38, "CL_MIX": 0.30}
+            cl_rows, cl_stats = ks_find_papers(cl_cache, cjk_q, limit=10, vector_scores=cl_vecs)
+            assert cl_stats.get("cross_lingual_mode") is True, cl_stats
+            assert [r["key"] for r in cl_rows] == ["CL_TOP", "CL_MID"], (cl_rows, cl_stats)
+            assert all(r["relevance"] >= 80.0 for r in cl_rows)
+            assert cl_rows[0]["relevance"] >= cl_rows[1]["relevance"]
+
+            mixed_q = "\u7a7a\u95f4\u8f6c\u5f55\u7ec4 SpatialDE"
+            mixed_vecs = {"CL_MIX": 0.66, "CL_TOP": 0.32, "CL_MID": 0.31, "CL_REL_DROP": 0.25, "CL_LOW": 0.20}
+            mx_rows, mx_stats = ks_find_papers(cl_cache, mixed_q, limit=10, vector_scores=mixed_vecs)
+            assert mx_stats.get("cross_lingual_mode") is True, mx_stats
+            assert [r["key"] for r in mx_rows] == ["CL_MIX"], (mx_rows, mx_stats)
+            pure_cjk_rows, _ = ks_find_papers(cl_cache, "\u7a7a\u95f4\u8f6c\u5f55\u7ec4", limit=10, vector_scores=mixed_vecs)
+            assert mx_rows[0]["relevance"] >= pure_cjk_rows[0]["relevance"] >= 80.0
+
+            en_rows, en_stats = ks_find_papers(cl_cache, "Automated Data Curation Pipelines", limit=10, vector_scores={"CL_TOP": 0.85, "CL_LOW": 0.20})
+            assert en_stats.get("cross_lingual_mode") is False, en_stats
+            assert en_rows and en_rows[0]["key"] == "CL_TOP"
+
+            # 44. v2.4.3 DELETE /knowledge/sessions route, startup self-check, and UI wiring.
+            assert "@app.delete('/knowledge/sessions')" in as_txt
+            assert "def knowledge_sessions_clear_all():" in as_txt
+            assert "'/knowledge/sessions'" in as_txt and "DELETE /knowledge/sessions" in as_txt
+            dash_txt = (ROOT / "web" / "templates" / "dashboard.html").read_text(encoding="utf-8")
+            ks_js_txt = (ROOT / "web" / "static" / "js" / "knowledge.js").read_text(encoding="utf-8")
+            assert 'id="knowledgeHistoryTitle"' in dash_txt
+            assert 'id="knowledgeClearAllBtn"' in dash_txt and 'onclick="clearAllKnowledgeSessions()"' in dash_txt
+            assert 'id="knowledgeHistoryList"' in dash_txt
+            assert "async function clearAllKnowledgeSessions()" in ks_js_txt
+            assert "clearBtn.disabled=rows.length===0" in ks_js_txt
+
+            # 45. v2.4.3 Unpublished manuscript / local document lifecycle, BibTeX/RIS, mirror, and version alignment.
+            from core.local_library import normalize_doc_type, extract_pdf_metadata
+            from core.bib_io import export_bibtex as bib_export_bibtex, export_ris as bib_export_ris
+            assert normalize_doc_type("manuscript") == "manuscript"
+            assert normalize_doc_type("local_doc") == "local_doc"
+            assert normalize_doc_type("invalid") == "published"
+            # Verify idempotent ALTER TABLE migration on an older DB lacking doc_type.
+            legacy_db = tmp_path / "legacy_nodoc.db"
+            raw_con = sqlite3.connect(str(legacy_db))
+            try:
+                raw_con.execute(
+                    """CREATE TABLE items(
+                        item_key TEXT PRIMARY KEY, paper_id TEXT UNIQUE NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled',
+                        authors_json TEXT NOT NULL DEFAULT '[]', year TEXT NOT NULL DEFAULT '', published TEXT NOT NULL DEFAULT '',
+                        journal TEXT NOT NULL DEFAULT '', doi TEXT NOT NULL DEFAULT '', pmid TEXT NOT NULL DEFAULT '',
+                        pmcid TEXT NOT NULL DEFAULT '', arxiv_id TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+                        abstract TEXT NOT NULL DEFAULT '', item_type TEXT NOT NULL DEFAULT 'journalArticle',
+                        date_added TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
+                        source_origin TEXT NOT NULL DEFAULT 'manual', user_notes TEXT NOT NULL DEFAULT ''
+                    )"""
+                )
+                raw_con.execute("INSERT INTO items(item_key, paper_id, title) VALUES('OLD1', 'pid_old1', 'Legacy Paper')")
+                raw_con.commit()
+            finally:
+                raw_con.close()
+            legacy_lib = LocalLibrary(base_dir=tmp_path / "legacy_base", db_path=legacy_db)
+            legacy_item = legacy_lib.get_item("OLD1")
+            assert legacy_item is not None and legacy_item.get("doc_type") == "published"
+            del legacy_lib
+            # Graceful fallback when online lookup finds no match.
+            fake_pdf = tmp_path / "working_draft.pdf"
+            fake_pdf.write_bytes(b"%PDF-1.4\n% minimal\n" + b"0" * 600)
+            extracted_nomatch = extract_pdf_metadata(
+                fake_pdf,
+                fallback_filename="working_draft.pdf",
+                online_lookup=True,
+                fetcher=lambda **_k: None,
+                enricher=lambda _t, _d: None,
+                injected_text="Internal Technical Report on Cortex_5 Pipeline",
+                injected_info={"title": "Internal Technical Report on Cortex_5 Pipeline", "page_count": 2},
+            )
+            assert extracted_nomatch["online_match_found"] is False
+            assert extracted_nomatch["title"] == "Internal Technical Report on Cortex_5 Pipeline"
+            # Insert manuscript and local_doc items with empty DOI/journal/year.
+            ms_item, ms_dup = lib.add_item(
+                {"title": "My Unpublished Draft", "authors": ["Alice Researcher"], "doc_type": "manuscript"},
+                source_origin="manuscript_upload",
+                deduplicate=False,
+            )
+            assert not ms_dup and ms_item["doc_type"] == "manuscript"
+            ld_item, _ = lib.add_item(
+                {"title": "Lab Protocol Memo", "doc_type": "local_doc"},
+                source_origin="manuscript_upload",
+                deduplicate=False,
+            )
+            assert ld_item["doc_type"] == "local_doc"
+            lib.save_research_card(
+                ms_item["key"],
+                "[Problem]\nDraft problem",
+                card_dict={"problem": "Draft problem", "keywords": "draft, notes"},
+                evidence_level="full_text",
+                model="ollama:test",
+            )
+            ms_bib = bib_export_bibtex(ms_item)
+            assert "@unpublished{" in ms_bib and "note = {Unpublished manuscript}" in ms_bib
+            ld_bib = bib_export_bibtex(ld_item)
+            assert "@misc{" in ld_bib and "note = {Local document}" in ld_bib
+            assert "TY  - UNPB" in bib_export_ris(ms_item)
+            assert "TY  - GEN" in bib_export_ris(ld_item)
+            ms_cache = lib.build_cache_payload()
+            assert ms_cache["items"][ms_item["key"]]["doc_type"] == "manuscript"
+            mini_ms = [p for n in ms_cache["tree"] for p in n["items"] if p["key"] == ms_item["key"]]
+            assert mini_ms and mini_ms[0]["doc_type"] == "manuscript"
+            # Sync mirror and check metadata.json has doc_type.
+            mirror_dir_243 = tmp_path / "mirror_243"
+            mirror_243 = LocalMirror(tmp_path, lib)
+            mirror_243.sync(settings={"mirror": {"enabled": True, "directory": str(mirror_dir_243)}}, force=True)
+            found_ms_meta = False
+            for mp in mirror_dir_243.rglob("metadata.json"):
+                obj = json.loads(mp.read_text(encoding="utf-8"))
+                if obj.get("item_key") == ms_item["key"]:
+                    assert obj.get("doc_type") == "manuscript"
+                    found_ms_meta = True
+            assert found_ms_meta
+            # Switch doc_type via update_item.
+            lib.update_item(ms_item["key"], {"doc_type": "published", "doi": "10.1000/test-ms"})
+            assert lib.get_item(ms_item["key"])["doc_type"] == "published"
+            assert lib.delete_item(ms_item["key"]) and lib.delete_item(ld_item["key"])
+            del mirror_243
+            # Server skip & version checks.
+            assert "skipped_reason='manuscript'" in as_txt
+            assert "skipped_local=skipped_local" in as_txt
+            assert "source_origin = 'manuscript_upload'" in as_txt
+            assert 'SERVER_VERSION = "2.4.3"' in as_txt and 'SERVICE_VERSION = "2.4.3"' in as_txt and 'APP_VERSION = "2.4.3"' in as_txt
+            assert "2.4.3-local" in (ROOT / "core" / "embeddings.py").read_text(encoding="utf-8")
+            assert "Literature-Agent/2.4.3" in (ROOT / "core" / "pdf_resolver.py").read_text(encoding="utf-8")
+            assert "Literature-Agent/2.4.3" in (ROOT / "sources" / "semantic_scholar.py").read_text(encoding="utf-8")
+            assert "v2.4.3" in dash_txt and "?v=2.4.3" in dash_txt and "?v=2.4.2" not in dash_txt
+            assert "v2.4.3" in (ROOT / "web" / "templates" / "settings.html").read_text(encoding="utf-8")
+            assert 'id="addPdfManuscript"' in dash_txt and 'id="editDocType"' in dash_txt
+
+            # 46. v2.4.3 Inline code rendering with KaTeX, Cortex_5, XSS escaping, bold/link nesting, and URL protection.
+            node_code_script = (
+                "const fs=require('fs'),vm=require('vm');"
+                f"const katex=require({json.dumps(katex_js_path)});"
+                "const ctx={console,setTimeout,clearTimeout,globalThis:null,katex,document:{getElementById:()=>null,querySelector:()=>null},fetch:()=>Promise.resolve({})};"
+                "ctx.globalThis=ctx;"
+                "vm.createContext(ctx);"
+                f"vm.runInContext(fs.readFileSync({json.dumps(core_js_path)},'utf8'),ctx);"
+                "const out=ctx.formatCardBody('Split `val` and `val1+train1k` on `pool5`/`fc6`, guard `$HOME` and `a*b*c` and `foo<bar>` and `https://example.com`, bold **`ok`**, link [`repo`](https://github.com/a/b), id Cortex_5, math $x^2$, bare https://openai.com.');"
+                "const checks=["
+                "out.includes('<code class=\"inlineCode\">val</code>'),"
+                "out.includes('<code class=\"inlineCode\">val1+train1k</code>'),"
+                "out.includes('<code class=\"inlineCode\">pool5</code>'),"
+                "out.includes('<code class=\"inlineCode\">fc6</code>'),"
+                "out.includes('<code class=\"inlineCode\">$HOME</code>'),"
+                "out.includes('<code class=\"inlineCode\">a*b*c</code>'),"
+                "out.includes('<code class=\"inlineCode\">foo&lt;bar&gt;</code>'),"
+                "out.includes('<code class=\"inlineCode\">https://example.com</code>'),"
+                "out.includes('<strong><code class=\"inlineCode\">ok</code></strong>'),"
+                "out.includes('<a href=\"https://github.com/a/b\" target=\"_blank\" rel=\"noopener noreferrer\"><code class=\"inlineCode\">repo</code></a>'),"
+                "out.includes('Cortex_5'),"
+                "out.includes('katex'),"
+                "out.includes('<a href=\"https://openai.com\"'),"
+                "!out.includes('`val`')"
+                "];"
+                "if(checks.some(c=>!c)){console.error(checks,out);process.exit(1);}"
+            )
+            nc_res = subprocess.run(["node", "-e", node_code_script], capture_output=True, text=True)
+            assert nc_res.returncode == 0, f"node inline code test failed: {nc_res.stderr}"
+
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None
