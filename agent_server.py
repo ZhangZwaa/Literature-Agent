@@ -14,17 +14,18 @@ import hashlib
 import shutil
 import uuid
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.3.3"
+SERVER_VERSION = "2.4.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.3.3"
+SERVICE_VERSION = "2.4.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -70,6 +71,20 @@ from core.embeddings import (
     sync_cache_index,
     search_local_embeddings,
     score_texts_with_embeddings,
+    ensure_scope_embeddings,
+)
+from core.roadmap_service import (
+    collect_roadmap_papers,
+    build_roadmap_prompt,
+    parse_and_validate_roadmap,
+    compute_roadmap_id,
+    save_roadmap_version,
+    list_roadmaps,
+    get_roadmap,
+    delete_roadmap,
+    scan_roadmap_milestones,
+    roadmap_to_svg,
+    roadmap_to_markdown,
 )
 from core.knowledge_service import retrieve as knowledge_retrieve, build_prompt as knowledge_build_prompt
 from core.metadata_enrichment import enrich_metadata
@@ -87,7 +102,11 @@ from sources.openalex import (
 )
 from sources.crossref import search as _crossref_search
 from sources.semantic_scholar import search as _semantic_scholar_search, cooldown_remaining as _semantic_scholar_cooldown_remaining
-from core.source_router import route_sources as _route_sources
+from core.source_router import (
+    route_sources as _route_sources,
+    infer_milestone_year_and_anchor as _infer_milestone_year_and_anchor,
+    smart_topic_clause as _smart_topic_clause,
+)
 from core.pdf_resolver import (
     safe_filename as _safe_filename,
     download_urls as pdf_download_urls,
@@ -105,7 +124,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.4.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -265,6 +284,7 @@ def run_job(mode, item_key=None, force=False):
                     raise RuntimeError("Manual analysis was skipped by legacy summary state; no parseable Research Card exists")
             clear_card_cache(item_key)
             _refresh_dashboard_snapshot()
+            _schedule_local_index(only_keys=[item_key] if item_key else None)
             result = f"{mode}: {status}"
         set_state(last_result=result, stage="done", stage_message=result)
     except Exception as exc:
@@ -880,6 +900,9 @@ If the user explicitly doubts the terminology, give at most 3 high-confidence al
 
 CRITICAL ROUTING RULES:
 - SEARCH/topic = broad retrieval concept. It MUST remain in the retrieval query. Example: in "latest AI papers, select 5 methodology papers", AI is SEARCH/topic and methodology is PAPER/required_filter. Never replace AI with methodology.
+- Do NOT collapse broad natural-language topic intent into one long rigid quoted phrase. Keep SEARCH/topic concise (1-3 core academic words, e.g. "computer vision", "protein folding").
+- When a starting year or milestone era is stated or implied (e.g. "starting from ResNet", "since 2015"), emit a separate item with scope="PAPER", role="required_filter", type="year_range", constraint="HARD", value="YYYY-YYYY" (e.g. "2015-2027").
+- When a specific named landmark paper or method is referenced (e.g. ResNet, Transformer, BERT, ViT), emit a separate item with scope="SEARCH", role="seed", type="anchor_paper", value="<canonical paper title or method name>".
 - PAPER/required_filter may be a semantic property rather than a literal database keyword. Terms such as methodology paper, clinical validation, real-world study, benchmark paper, review article, or high methodological quality should normally be screened AFTER broad retrieval unless the wording gives a literal topical phrase.
 - PERSON/research_profile is evidence for resolving a person and MUST NOT become a paper-topic filter.
 - PROJECT evidence resolves a project/grant first; it is not automatically a paper topic.
@@ -1103,11 +1126,11 @@ def _compile_quick_from_semantic_plan(text, plan, base):
     """
     out=dict(base); items=list((plan or {}).get('items') or [])
     retrieval=[]; semantic_filters=[]; identity_evidence=[]; project_evidence=[]; seen=set()
+    plan_anchors=[]; plan_year_from=None; plan_year_to=None
     def add_clause(x):
         x=str(x or '').strip()
         if x and x.lower() not in seen:
             seen.add(x.lower()); retrieval.append(x)
-    def quoted(v): return '"'+str(v or '').replace('"','').strip()+'"'
 
     mode=str((plan or {}).get('mode') or 'TOPIC_DISCOVERY').upper()
     # Exact identifiers are deterministic and may anchor retrieval in every mode.
@@ -1118,10 +1141,19 @@ def _compile_quick_from_semantic_plan(text, plan, base):
         elif typ=='doi' or (role=='exact_identifier' and val.lower().startswith('10.')): add_clause(f'doi:"{val}"')
         elif typ in ('pmid','pmcid','arxiv_id'): add_clause(f'{typ}:"{val}"')
         elif typ=='nih_grant' or role=='project_identity': add_clause(f'grant:"{val}"')
+        elif typ=='year_range' or re.fullmatch(r'(19\d{2}|20\d{2})\s*[-–]\s*(19\d{2}|20\d{2})', val):
+            m_yr = re.search(r'(19\d{2}|20\d{2})\s*[-–]\s*(19\d{2}|20\d{2})', val)
+            if m_yr:
+                plan_year_from, plan_year_to = int(m_yr.group(1)), int(m_yr.group(2))
+        elif role=='seed' or typ=='anchor_paper':
+            if val not in plan_anchors:
+                plan_anchors.append(val)
 
     for x in items:
         val=str(x.get('value') or '').strip(); role=str(x.get('role') or '').lower(); scope=str(x.get('scope') or '').upper(); label=str(x.get('label') or '').lower(); typ=str(x.get('type') or '').lower()
         if not val: continue
+        if typ=='year_range' or (role=='seed' or typ=='anchor_paper'):
+            continue
         if scope=='PERSON':
             identity_evidence.append({'value':val,'role':role,'type':typ,'certainty':x.get('certainty'),'constraint':x.get('constraint')})
             if mode in ('ENTITY_PUBLICATIONS','MIXED'):
@@ -1138,10 +1170,10 @@ def _compile_quick_from_semantic_plan(text, plan, base):
             continue
         # SEARCH/topic is always retrieval material. This fixes topic loss when a PAPER filter exists.
         if scope=='SEARCH' and role=='topic':
-            add_clause(quoted(val)); continue
+            add_clause(_smart_topic_clause(val)); continue
         if scope=='PAPER':
             if role=='topic':
-                add_clause(quoted(val))
+                add_clause(_smart_topic_clause(val))
             elif role in ('required_filter','preferred_filter'):
                 semantic_filters.append({'value':val,'role':role,'constraint':x.get('constraint','SOFT'),'certainty':x.get('certainty','LIKELY')})
 
@@ -1150,7 +1182,17 @@ def _compile_quick_from_semantic_plan(text, plan, base):
     if mode=='TOPIC_DISCOVERY' and not retrieval:
         for x in items:
             if str(x.get('scope') or '').upper()=='PAPER' and str(x.get('role') or '').lower()=='topic' and str(x.get('value') or '').strip():
-                add_clause(quoted(x.get('value')))
+                add_clause(_smart_topic_clause(x.get('value')))
+
+    inf_from, inf_to, inf_anchors = _infer_milestone_year_and_anchor(text)
+    year_from = plan_year_from if plan_year_from is not None else inf_from
+    year_to = plan_year_to if plan_year_to is not None else inf_to
+    anchor_queries = list(dict.fromkeys(inf_anchors + plan_anchors))
+    if year_from is not None:
+        yr_end = year_to if year_to is not None else datetime.now().year
+        if not any(re.match(r'^year\s*:', c, re.I) for c in retrieval):
+            add_clause(f'year:{year_from}-{yr_end}')
+        year_to = yr_end
 
     # Output/ranking: prefer structured output, then evidence items, then deterministic text fallback.
     output=(plan or {}).get('output') if isinstance((plan or {}).get('output'),dict) else {}
@@ -1176,6 +1218,7 @@ def _compile_quick_from_semantic_plan(text, plan, base):
     newest = ranking in ('newest','newest_then_relevance') or any(str(x.get('role') or '').lower()=='ranking' and re.search(r'latest|newest|recent|date|最新|最近',str(x.get('value') or ''),re.I) for x in items)
     instr=[]
     if newest: instr.append('Sort by newest first')
+    if year_from is not None: instr.append(f'Publication year range (HARD): {year_from}-{year_to}')
     if semantic_filters:
         hard=[x['value'] for x in semantic_filters if str(x.get('constraint')).upper()=='HARD']
         soft=[x['value'] for x in semantic_filters if str(x.get('constraint')).upper()!='HARD']
@@ -1184,6 +1227,9 @@ def _compile_quick_from_semantic_plan(text, plan, base):
     if out.get('max_candidates'): instr.append(f'Return up to {out["max_candidates"]} papers')
     out['instructions']='. '.join(instr)
     out['query']=' AND '.join(retrieval)
+    out['year_from']=year_from
+    out['year_to']=year_to
+    out['anchor_queries']=anchor_queries
     out['semantic_mode']=mode
     out['semantic_target']=(plan or {}).get('target_description','')
     out['semantic_filters']=semantic_filters
@@ -1215,7 +1261,7 @@ def _compile_quick_from_semantic_plan(text, plan, base):
             q=out['query'].replace(token,expanded)
             if q not in rounds: rounds.append(q)
     out['query_rounds']=rounds[:3]
-    out['semantic_plan']={'mode':mode,'target_type':(plan or {}).get('target_type'),'target_description':(plan or {}).get('target_description'),'verification_policy':(plan or {}).get('verification_policy'),'strategy':(plan or {}).get('strategy'),'items':items,'output':{'limit':out.get('max_candidates'),'ranking':ranking or ('newest' if newest else 'relevance')},'source_routing':(plan or {}).get('source_routing') or {}}
+    out['semantic_plan']={'mode':mode,'target_type':(plan or {}).get('target_type'),'target_description':(plan or {}).get('target_description'),'verification_policy':(plan or {}).get('verification_policy'),'strategy':(plan or {}).get('strategy'),'items':items,'output':{'limit':out.get('max_candidates'),'ranking':ranking or ('newest' if newest else 'relevance')},'source_routing':(plan or {}).get('source_routing') or {},'year_from':year_from,'year_to':year_to,'anchor_queries':anchor_queries}
     return out
 
 @app.post('/watch/quick/preview')
@@ -1237,6 +1283,13 @@ def preview_quick_watch():
             planner_fallback=True
     out=_basic_quick_search_fallback(text,base) if planner_fallback else _compile_quick_from_semantic_plan(text,semantic,base)
     out['search_mode']=search_mode
+    if planner_fallback:
+        inf_from, inf_to, inf_anchors = _infer_milestone_year_and_anchor(text)
+        out['year_from'] = inf_from
+        out['year_to'] = inf_to
+        out['anchor_queries'] = inf_anchors
+        if inf_from is not None and not re.search(r'\byear\s*:', out.get('query', ''), re.I):
+            out['query'] = (out['query'] + ' AND ' if out.get('query') else '') + f'year:{inf_from}-{inf_to}'
     # Deterministic identifiers survive even if the model omits them.
     for oid in re.findall(r'(?<!\d)(\d{4}-\d{4}-\d{4}-\d{3}[\dXx])(?!\d)',text):
         if not re.search(r'orcid\s*:',out['query'],re.I): out['query']=(out['query']+' AND ' if out['query'] else '')+f'orcid:"{oid}"'
@@ -1261,14 +1314,19 @@ def run_quick_watch():
     if search_mode not in ('latest','foundational','reviews'): search_mode='latest'
     requested_sources=[x for x in (task.get('sources') or ['pubmed','europe_pmc','arxiv','openalex','crossref','semantic_scholar']) if x in ('pubmed','europe_pmc','arxiv','openalex','crossref','semantic_scholar')]
     plans,runnable=_source_search_plan(query,requested_sources)
-    clean={'id':'quick-search','name':str(task.get('name') or 'Quick Search')[:100],'enabled':True,'frequency':'daily','threshold':max(0,min(100,int(task.get('threshold',0)))),'max_candidates':max(1,min(100,int(task.get('max_candidates',10)))),'query':query,'instructions':str(task.get('instructions') or '').strip(),'search_mode':search_mode,'sources':runnable,'semantic_mode':str(task.get('semantic_mode') or ''),'semantic_filters':list(task.get('semantic_filters') or []),'identity_evidence':list(task.get('identity_evidence') or []),'project_evidence':list(task.get('project_evidence') or []),'term_expansions':list(task.get('term_expansions') or []),'query_rounds':list(task.get('query_rounds') or []),'semantic_plan':task.get('semantic_plan') if isinstance(task.get('semantic_plan'),dict) else {},'auto_source_routing':bool(task.get('auto_source_routing',True))}
+    clean={'id':'quick-search','name':str(task.get('name') or 'Quick Search')[:100],'enabled':True,'frequency':'daily','threshold':max(0,min(100,int(task.get('threshold',0)))),'max_candidates':max(1,min(100,int(task.get('max_candidates',10)))),'query':query,'instructions':str(task.get('instructions') or '').strip(),'search_mode':search_mode,'sources':runnable,'year_from':task.get('year_from'),'year_to':task.get('year_to'),'anchor_queries':list(task.get('anchor_queries') or []),'semantic_mode':str(task.get('semantic_mode') or ''),'semantic_filters':list(task.get('semantic_filters') or []),'identity_evidence':list(task.get('identity_evidence') or []),'project_evidence':list(task.get('project_evidence') or []),'term_expansions':list(task.get('term_expansions') or []),'query_rounds':list(task.get('query_rounds') or []),'semantic_plan':task.get('semantic_plan') if isinstance(task.get('semantic_plan'),dict) else {},'auto_source_routing':bool(task.get('auto_source_routing',True))}
     try:
         r=run_watch_once(force=True,adhoc_task=clean)
         ex=(r.get('execution') or [{}])[0]; attempted=ex.get('attempted_sources') or []
         clean['source_routing_preview']=ex.get('source_routing') or clean.get('source_routing_preview') or {}
         if not attempted:
             return jsonify(ok=False,message='Search failed before retrieval: no sources were executed',**r),422
-        return jsonify(ok=True,message=f"Quick Search complete: {r['new_candidates']} new candidates",search=clean,plan=plans,**r)
+        filtered_out = int(ex.get('filtered_out_by_constraints') or 0)
+        if r['new_candidates'] == 0 and filtered_out > 0:
+            msg = f"Quick Search complete: 0 candidates passed constraints ({filtered_out} filtered out)"
+        else:
+            msg = f"Quick Search complete: {r['new_candidates']} new candidates"
+        return jsonify(ok=True,message=msg,search=clean,plan=plans,**r)
     except Exception as exc:return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
 
 @app.post('/watch/task/<task_id>/run')
@@ -1316,11 +1374,19 @@ def models_settings_set():
     data = request.get_json(silent=True) or {}
     try:
         router = _llm_router()
+        prev_emb = str(router.local.config.get("embedding_model") or "").strip()
+        prev_prov = str(router.local.config.get("provider") or "").strip().lower()
         state = router.save_models(
             data.get("online") or {},
             data.get("local") or {},
             task_routing=data.get("task_routing"),
         )
+        next_local = state.get("local") or {}
+        next_emb = str(next_local.get("embedding_model") or "").strip()
+        next_prov = str(next_local.get("provider") or "").strip().lower()
+        reindex_started = False
+        if (prev_emb, prev_prov) != (next_emb, next_prov):
+            reindex_started = _schedule_local_index(only_keys=None)
         mode = state.get("routing_mode")
         mode_label = {
             "hybrid": "Hybrid routing",
@@ -1328,7 +1394,10 @@ def models_settings_set():
             "online_only": "Online-only routing (all tasks use Online LLM)",
             "local_only": "Local-only routing (all tasks use Local LLM)",
         }.get(mode, mode)
-        return jsonify(ok=True, **state, message=f"Models saved. {mode_label}.")
+        msg = f"Models saved. {mode_label}."
+        if (prev_emb, prev_prov) != (next_emb, next_prov):
+            msg += " Local vector index rebuild scheduled."
+        return jsonify(ok=True, **state, reindex_started=reindex_started, message=msg)
     except ValueError as exc:
         return jsonify(ok=False, message=str(exc), error=str(exc)), 400
     except Exception as exc:
@@ -1372,6 +1441,8 @@ def local_llm_settings_set():
     try:
         data = request.get_json(silent=True) or {}
         router = _llm_router()
+        prev_emb = str(router.local.config.get("embedding_model") or "").strip()
+        prev_prov = str(router.local.config.get("provider") or "").strip().lower()
         next_local_model = str(data.get("model", router.local.config.get("model", "")) or "").strip()
         next_enabled = False if not next_local_model else bool(data.get("enabled", True))
         LLMRouter.validate_models(
@@ -1383,6 +1454,10 @@ def local_llm_settings_set():
         data["model"] = next_local_model
         data["enabled"] = next_enabled
         router.local.save_config(data)
+        next_emb = str(router.local.config.get("embedding_model") or "").strip()
+        next_prov = str(router.local.config.get("provider") or "").strip().lower()
+        if (prev_emb, prev_prov) != (next_emb, next_prov):
+            _schedule_local_index(only_keys=None)
         payload={'ok':True, **router.local.public_config(), 'status':router.local.health(), 'routing_mode':router.routing_mode()}
         return jsonify(payload)
     except ValueError as exc:
@@ -1506,31 +1581,70 @@ def _local_llm_cfg():
 
 @app.post("/local/index")
 def build_local_index():
-    """Incremental local semantic index. Zero cloud LLM calls."""
+    """Incremental local semantic index."""
     try:
         stats=sync_cache_index(_read_dashboard_cache(),local_llm_cfg=_local_llm_cfg())
-        return jsonify(ok=True,gemini_calls=0,**stats,message=f"Local search index updated: {stats['indexed']} changed · {stats['unchanged']} unchanged · {stats['removed']} removed · 0 LLM calls")
+        msg=f"Local search index updated: {stats['indexed']} changed · {stats['unchanged']} unchanged · {stats['removed']} removed"
+        if stats.get('errors'):
+            msg+=f" · {stats['errors']} error(s)"
+        return jsonify(ok=True,gemini_calls=0,**stats,message=msg)
     except Exception as exc:return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
 
 _local_index_lock=threading.Lock()
+_local_index_state_lock=threading.Lock()
 _local_index_running=False
-def _auto_index_worker():
-    global _local_index_running
+_local_index_pending_full=False
+_local_index_pending_keys=set()
+
+def _run_scheduled_local_index():
+    global _local_index_running, _local_index_pending_full
     try:
-        with _local_index_lock:
-            sync_cache_index(_read_dashboard_cache(),local_llm_cfg=_local_llm_cfg())
-    except Exception:
-        try:
-            with open(BASE_DIR/'agent.log','a',encoding='utf-8') as f:f.write('\nLOCAL INDEX ERROR\n'+traceback.format_exc()+'\n')
-        except Exception: pass
-    finally:_local_index_running=False
+        while True:
+            with _local_index_state_lock:
+                if _local_index_pending_full:
+                    run_full=True
+                    keys=None
+                    _local_index_pending_full=False
+                    _local_index_pending_keys.clear()
+                elif _local_index_pending_keys:
+                    run_full=False
+                    keys=list(_local_index_pending_keys)
+                    _local_index_pending_keys.clear()
+                else:
+                    _local_index_running=False
+                    return
+            try:
+                with _local_index_lock:
+                    sync_cache_index(_read_dashboard_cache(),local_llm_cfg=_local_llm_cfg(),only_keys=(None if run_full else keys))
+            except Exception:
+                try:
+                    with open(BASE_DIR/'agent.log','a',encoding='utf-8') as f:f.write('\nLOCAL INDEX ERROR\n'+traceback.format_exc()+'\n')
+                except Exception: pass
+    finally:
+        with _local_index_state_lock:
+            _local_index_running=False
+
+def _schedule_local_index(only_keys=None):
+    """Coalesce background embedding updates so concurrent saves never spawn duplicate rebuilds."""
+    global _local_index_running, _local_index_pending_full
+    with _local_index_state_lock:
+        if only_keys is None:
+            _local_index_pending_full=True
+            _local_index_pending_keys.clear()
+        elif not _local_index_pending_full:
+            for k in only_keys:
+                ks=str(k or '').strip()
+                if ks: _local_index_pending_keys.add(ks)
+        if _local_index_running:
+            return False
+        _local_index_running=True
+    threading.Thread(target=_run_scheduled_local_index,daemon=True).start()
+    return True
 
 @app.post('/local/index/auto')
 def auto_local_index():
-    global _local_index_running
-    if _local_index_running:return jsonify(ok=True,started=False,message='Local index update already running')
-    _local_index_running=True; threading.Thread(target=_auto_index_worker,daemon=True).start()
-    return jsonify(ok=True,started=True,message='Local index update scheduled')
+    started=_schedule_local_index(only_keys=None)
+    return jsonify(ok=True,started=started,message=('Local index update scheduled' if started else 'Local index update already running'))
 
 @app.get("/local/related/<item_key>")
 def local_related(item_key):
@@ -1585,7 +1699,10 @@ def knowledge_find():
     cache=_read_dashboard_cache(); top_k=min(20,max(1,int(data.get('top_k',10) or 10)))
     vec_scores={}
     try:
-        vec_scores=search_local_embeddings(question,candidate_keys=list((cache.get('items') or {}).keys()),limit=max(40,top_k*4),local_llm_cfg=_local_llm_cfg())
+        _lcfg=_local_llm_cfg()
+        _cand_keys=list((cache.get('items') or {}).keys())
+        ensure_scope_embeddings(cache,candidate_keys=_cand_keys,local_llm_cfg=_lcfg)
+        vec_scores=search_local_embeddings(question,candidate_keys=_cand_keys,limit=max(40,top_k*4),local_llm_cfg=_lcfg)
     except Exception:
         vec_scores={}
     rows,stats=knowledge_retrieve(cache,question,limit=top_k,collection_key=str(data.get('collection_key') or '').strip() or None,include_subcollections=bool(data.get('include_subcollections',True)),threshold=float(data.get('threshold',28) or 28),vector_scores=vec_scores)
@@ -1667,10 +1784,11 @@ def knowledge_enrich_metadata():
 
         if updated:
             _refresh_dashboard_snapshot()
+            _schedule_local_index(only_keys=[u['key'] for u in updated if u.get('key')])
         already_complete = max(0, len(items) - len(targets))
         msg = (
             f"Metadata enrichment: {len(items)} papers scanned · {already_complete} complete · "
-            f"{len(targets)} searched · {len(updated)} enriched · {len(failed)} failed · 0 LLM calls"
+            f"{len(targets)} searched · {len(updated)} enriched · {len(failed)} failed"
         )
         return jsonify(
             ok=True,
@@ -1791,6 +1909,187 @@ def comparison_get(cid):
     return jsonify(ok=True,id=cid,label=c.get('label'),cached=True,version=len(versions),created_at=v.get('created_at'),
                    result=v.get('result') or {},sources=v.get('sources') or [],gemini_calls=0)
 
+
+def _roadmap_sources(papers):
+    return [
+        {
+            'index': p['index'],
+            'key': p['key'],
+            'title': p['title'],
+            'year': p.get('year', ''),
+            'doi': p.get('doi', ''),
+            'evidence_level': p.get('evidence_level', 'metadata'),
+            'has_pdf': bool(p.get('has_pdf')),
+        }
+        for p in papers
+    ]
+
+
+def _serialize_roadmap_response(rec, version_num=None, cached=True):
+    versions = rec.get('versions') or []
+    if not versions:
+        return None
+    if version_num is None:
+        v_idx = len(versions) - 1
+    else:
+        try:
+            v_idx = max(0, min(len(versions) - 1, int(version_num) - 1))
+        except Exception:
+            v_idx = len(versions) - 1
+    v = versions[v_idx]
+    result = v.get('result') or {}
+    sources = v.get('sources') or []
+    milestones = rec.get('milestones') or []
+    version_meta = [
+        {
+            'version': i + 1,
+            'created_at': ver.get('created_at', ''),
+            'model': ver.get('model', ''),
+            'provider': ver.get('provider', ''),
+        }
+        for i, ver in enumerate(versions)
+    ]
+    return {
+        'ok': True,
+        'id': rec['id'],
+        'scope_key': rec.get('scope_key', ''),
+        'title': result.get('title') or rec.get('title') or 'Research Roadmap',
+        'paper_keys': rec.get('paper_keys') or [],
+        'cached': cached,
+        'version': v_idx + 1,
+        'version_count': len(versions),
+        'versions': version_meta,
+        'created_at': v.get('created_at', ''),
+        'model': v.get('model', ''),
+        'provider': v.get('provider', ''),
+        'result': result,
+        'sources': sources,
+        'milestones': milestones,
+        'svg': roadmap_to_svg(result, sources),
+        'markdown': roadmap_to_markdown(result, sources, milestones),
+    }
+
+
+@app.get('/library/roadmaps')
+def roadmap_history():
+    try:
+        return jsonify(ok=True, roadmaps=list_roadmaps())
+    except Exception as exc:
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.post('/library/roadmap')
+def roadmap_create():
+    data = request.get_json(silent=True) or {}
+    item_keys = data.get('item_keys') or None
+    collection_key = str(data.get('collection_key') or '').strip() or None
+    include_sub = bool(data.get('include_subcollections', True))
+    force = bool(data.get('force', False))
+    custom_title = str(data.get('title') or '').strip()
+    cache = _read_dashboard_cache()
+    try:
+        papers = collect_roadmap_papers(
+            cache,
+            item_keys=item_keys,
+            collection_key=collection_key,
+            include_subcollections=include_sub,
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    scope_key = f'col:{collection_key}' if (collection_key and not item_keys) else ''
+    paper_keys = [p['key'] for p in papers if p.get('key')]
+    rid = compute_roadmap_id(paper_keys, scope_key=scope_key)
+    existing = get_roadmap(rid)
+    if existing and existing.get('versions') and not force:
+        payload = _serialize_roadmap_response(existing, cached=True)
+        return jsonify(payload)
+
+    scope_label = custom_title
+    if not scope_label and collection_key:
+        def _find_col_name(nodes):
+            for n in nodes or []:
+                if n.get('key') == collection_key:
+                    return str(n.get('name') or '')
+                hit = _find_col_name(n.get('children') or [])
+                if hit:
+                    return hit
+            return ''
+        scope_label = _find_col_name(cache.get('tree') or [])
+    fallback_title = custom_title or scope_label or 'Research Roadmap'
+    lang = read_settings().get('output_language', 'english')
+    try:
+        prompt = build_roadmap_prompt(papers, scope_label=fallback_title, output_language=lang)
+        raw_out, used_side, used_model = _llm_router().generate_for_task('roadmap', prompt, expect_json=True)
+        result = parse_and_validate_roadmap(raw_out, papers, fallback_title=fallback_title)
+        sources = _roadmap_sources(papers)
+        now = datetime.now().isoformat(timespec='seconds')
+        entry = {
+            'created_at': now,
+            'provider': used_side,
+            'model': used_model,
+            'result': result,
+            'sources': sources,
+        }
+        save_roadmap_version(rid, scope_key, result.get('title') or fallback_title, paper_keys, entry)
+        rec = get_roadmap(rid)
+        return jsonify(_serialize_roadmap_response(rec, cached=False))
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nROADMAP ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}', message=f'Roadmap generation failed: {exc}'), 500
+
+
+@app.get('/library/roadmap/<rid>')
+def roadmap_get(rid):
+    rec = get_roadmap(rid)
+    if not rec:
+        return jsonify(ok=False, message='Roadmap not found'), 404
+    ver_arg = request.args.get('version')
+    payload = _serialize_roadmap_response(rec, version_num=ver_arg, cached=True)
+    if not payload:
+        return jsonify(ok=False, message='Roadmap has no saved versions'), 404
+    return jsonify(payload)
+
+
+@app.delete('/library/roadmap/<rid>')
+def roadmap_delete(rid):
+    ok = delete_roadmap(rid)
+    if not ok:
+        return jsonify(ok=False, message='Roadmap not found'), 404
+    return jsonify(ok=True, id=rid, message='Roadmap deleted')
+
+
+@app.post('/library/roadmap/<rid>/milestones')
+def roadmap_milestones_scan(rid):
+    rec = get_roadmap(rid)
+    if not rec:
+        return jsonify(ok=False, message='Roadmap not found'), 404
+    data = request.get_json(silent=True) or {}
+    min_overlap = max(2, min(10, int(data.get('min_overlap', 2) or 2)))
+    limit = max(1, min(25, int(data.get('limit', 12) or 12)))
+    try:
+        cache = _read_dashboard_cache()
+        found = scan_roadmap_milestones(rec, cache, min_overlap=min_overlap, limit=limit)
+        rec = get_roadmap(rid)
+        payload = _serialize_roadmap_response(rec, cached=True) or {}
+        return jsonify(
+            ok=True,
+            id=rid,
+            milestones=found,
+            markdown=payload.get('markdown', ''),
+            message=f'Found {len(found)} missing milestone(s)',
+        )
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nROADMAP MILESTONES ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
 @app.post("/knowledge/ask")
 def knowledge_ask():
     data=request.get_json(silent=True) or {}; question=str(data.get("question") or "").strip()
@@ -1804,7 +2103,10 @@ def knowledge_ask():
             keep=set(selected_keys); work_cache=dict(cache); work_cache['items']={k:v for k,v in (cache.get('items') or {}).items() if k in keep}; collection_key=None
         vec_scores={}
         try:
-            vec_scores=search_local_embeddings(question,candidate_keys=list((work_cache.get('items') or {}).keys()),limit=max(40,top_k*5),local_llm_cfg=_local_llm_cfg())
+            _lcfg=_local_llm_cfg()
+            _cand_keys=list((work_cache.get('items') or {}).keys())
+            ensure_scope_embeddings(work_cache,candidate_keys=_cand_keys,local_llm_cfg=_lcfg)
+            vec_scores=search_local_embeddings(question,candidate_keys=_cand_keys,limit=max(40,top_k*5),local_llm_cfg=_lcfg)
         except Exception:
             vec_scores={}
         rows,stats=knowledge_retrieve(work_cache,question,limit=top_k,collection_key=collection_key,include_subcollections=include_subcollections,vector_scores=vec_scores)
@@ -1916,7 +2218,7 @@ def status():
         s = dict(_state)
     router = _llm_router()
     heavy = router.active_heavy_info()
-    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=heavy["model"], provider=heavy["provider"], routing_mode=router.routing_mode(), roots=[], output_language=read_settings()["output_language"], **s)
+    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=heavy["model"], provider=heavy["provider"], routing_mode=router.routing_mode(), roots=[], output_language=read_settings()["output_language"], accept_enrichment=_accept_bg_snapshot(), **s)
 
 @app.get("/library")
 def library():
@@ -2322,7 +2624,7 @@ def library_add_item():
             try:
                 contact = str((read_settings().get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
                 cands = pdf_oa_candidates(item, contact)
-                path, prov = pdf_download_candidates(item, cands, _download_dir())
+                path, prov = pdf_download_candidates(item, cands, _download_dir(), timeout=15)
                 if path:
                     lib.attach_pdf(item['key'], path, source=(prov or {}).get('source', 'oa_recovery'), original_filename=path.name, settings=read_settings())
                     pdf_attached = True
@@ -2331,6 +2633,7 @@ def library_add_item():
             except Exception:
                 pass
         _refresh_dashboard_snapshot()
+        _schedule_local_index(only_keys=[item['key']])
         msg = 'Duplicate paper detected; merged into existing record' if is_dup else f"Added: {item['title']}"
         if pdf_attached:
             msg += f" · PDF attached ({pdf_source})"
@@ -2409,6 +2712,7 @@ def library_upload_pdf():
 
     if results:
         _refresh_dashboard_snapshot()
+        _schedule_local_index(only_keys=[r['item_key'] for r in results if r.get('item_key')])
     if not results and errors:
         return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
     warnings = [r['metadata_warning'] for r in results if r.get('metadata_warning')]
@@ -2704,6 +3008,7 @@ def item_update_api(item_key):
     try:
         updated = _lib().update_item(item_key, data)
         _refresh_dashboard_snapshot()
+        _schedule_local_index(only_keys=[item_key])
         return jsonify(ok=True, message='Paper updated', item=updated)
     except KeyError:
         return jsonify(ok=False, message='Paper not found'), 404
@@ -2822,7 +3127,7 @@ def library_import_bib():
                     if auto_oa_pdf and not pdf_ok:
                         try:
                             cands = pdf_oa_candidates(item, contact)
-                            dl_path, prov = pdf_download_candidates(item, cands, storage_dir)
+                            dl_path, prov = pdf_download_candidates(item, cands, storage_dir, timeout=15)
                             if dl_path:
                                 lib.attach_pdf(
                                     item['key'],
@@ -2852,6 +3157,7 @@ def library_import_bib():
 
     if results:
         _refresh_dashboard_snapshot()
+        _schedule_local_index(only_keys=[r['item_key'] for r in results if r.get('item_key')])
     if not results and errors:
         return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
 
@@ -2977,6 +3283,7 @@ def item_notes_update_api(item_key):
     try:
         updated = _lib().update_item(item_key, {'user_notes': notes})
         _refresh_dashboard_snapshot()
+        _schedule_local_index(only_keys=[item_key])
         return jsonify(ok=True, item_key=item_key, user_notes=updated.get('user_notes', ''), message='Notes saved')
     except KeyError:
         return jsonify(ok=False, message='Paper not found'), 404
@@ -3283,20 +3590,28 @@ def _local_keyword_score(candidate, query):
     text=(candidate.get('title','')+' '+candidate.get('abstract','')).lower(); hit=sum(1 for w in words if w in text)
     return min(100, int(35+65*hit/max(1,min(len(words),8))))
 
-def _screen_candidates_with_llm(rows, category, threshold, instructions=''):
+def _screen_candidates_with_llm(rows, category, threshold, instructions='', search_mode='latest'):
     if not rows: return []
-    payload=[{'id':r['id'],'title':r['title'],'abstract':r.get('abstract','')[:2500],'year':r.get('year'),'source':r.get('source')} for r in rows]
+    payload=[{'id':r['id'],'title':r['title'],'abstract':r.get('abstract','')[:2500],'year':r.get('year'),'source':r.get('source'),'cited_by_count':int(r.get('cited_by_count') or 0)} for r in rows]
+    mode_rule = (
+        "\nFOUNDATIONAL MODE: Do NOT penalize classic high-citation landmark papers solely because their abstract is missing or short."
+        if str(search_mode or 'latest').lower() == 'foundational'
+        else ""
+    )
     prompt=f'''{read_prompts()['watch_screen']}
 {read_prompts()['light_analysis']}
 
-Score literature candidates for a researcher's personal library. Category: {category}.\nSHARED USER-EDITABLE TAXONOMY:\n{role_prompts_combined(BASE_DIR)}\nUser instructions: {instructions}\nScore 0-100 primarily for RELEVANCE to the user's requested topic, then evidence/methodological value/novelty/reproducibility/recency. Do not reward prestige if irrelevant. Return JSON only: array of objects {{id,score,reason,classification,recommended_collections}}. classification must be one of research, methods, review. recommended_collections is an array of 0-2 concise suggested collection paths based ONLY on title/abstract/metadata; do not read or assume full text. One concise reason.\nCANDIDATES={json.dumps(payload,ensure_ascii=False)}'''
+Score literature candidates for a researcher's personal library. Category: {category}.\nSHARED USER-EDITABLE TAXONOMY:\n{role_prompts_combined(BASE_DIR)}\nUser instructions: {instructions}{mode_rule}\nEvaluate every HARD user constraint (such as year range, starting milestone paper/era, required study type, or exact topic). Set passes_constraints=false for any paper that violates a hard constraint (for example, published before a requested starting year or completely off-topic).\nScore 0-100 primarily for RELEVANCE to the user's requested topic, then evidence/methodological value/novelty/reproducibility/recency (or landmark impact in foundational mode). Do not reward prestige if irrelevant. Return JSON only: array of objects {{id,score,passes_constraints,reason,classification,recommended_collections}}. passes_constraints must be a JSON boolean. classification must be one of research, methods, review. recommended_collections is an array of 0-2 concise suggested collection paths based ONLY on title/abstract/metadata; do not read or assume full text. One concise reason.\nCANDIDATES={json.dumps(payload,ensure_ascii=False)}'''
     raw_out,_side,_model=_llm_router().generate_for_task('watch_screening',prompt,expect_json=True)
     raw=(raw_out or '').strip().replace('```json','').replace('```','').strip(); scored=json.loads(raw)
     by={x['id']:x for x in rows}; out=[]
     for s in scored if isinstance(scored,list) else []:
         cid=str(s.get('id',''))
         if cid not in by: continue
-        r=dict(by[cid]); r['score']=int(float(s.get('score',0) or 0)); r['reason']=str(s.get('reason','')); r['light_classification']=str(s.get('classification') or category); r['recommended_collections']=[str(x) for x in (s.get('recommended_collections') or [])[:2]]
+        pc = s.get('passes_constraints', True)
+        if pc is False or (isinstance(pc, str) and pc.strip().lower() in ('false', 'no', '0')):
+            continue
+        r=dict(by[cid]); r['score']=int(float(s.get('score',0) or 0)); r['passes_constraints']=True; r['reason']=str(s.get('reason','')); r['light_classification']=str(s.get('classification') or category); r['recommended_collections']=[str(x) for x in (s.get('recommended_collections') or [])[:2]]
         if r['score']>=threshold: out.append(r)
     return sorted(out,key=lambda x:x['score'],reverse=True)
 
@@ -3334,6 +3649,21 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
         if search_mode not in ('latest','foundational','reviews'): search_mode='latest'
         src_category='review' if search_mode=='reviews' else 'mixed'
         raw=[]; cat_calls=0; source_counts={}; source_errors={}; attempted=[]; last_checked=None if isinstance(adhoc_task,dict) else (state.get('tasks',{}).get(tid) or {}).get('last_checked')
+        # Parse explicit or compiled year bounds for deterministic hard gating.
+        year_from = task.get('year_from')
+        year_to = task.get('year_to')
+        if year_from is None or year_to is None:
+            m_yr = re.search(r'\byear\s*:\s*(\d{4})\s*-\s*(\d{4})\b', query, re.I)
+            if m_yr:
+                if year_from is None: year_from = int(m_yr.group(1))
+                if year_to is None: year_to = int(m_yr.group(2))
+        try: year_from = int(year_from) if year_from not in (None, '') else None
+        except Exception: year_from = None
+        try: year_to = int(year_to) if year_to not in (None, '') else None
+        except Exception: year_to = None
+        anchor_queries = [str(a).strip() for a in (task.get('anchor_queries') or []) if str(a).strip()]
+        has_constraints = bool(year_from or year_to or task.get('semantic_filters') or search_mode == 'foundational' or anchor_queries)
+        s2_has_key = bool(os.getenv('SEMANTIC_SCHOLAR_API_KEY', '').strip())
         # Source Router: free text/semantic intent decides needs; deterministic capability profiles decide order.
         # The task's source list is a hard allow-list, so manual Advanced overrides are always respected.
         allowed_sources=list(task.get('sources') or [])
@@ -3364,9 +3694,28 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
                     source_errors['identity_resolution']=entity_resolution.get('reason','Researcher identity unresolved')
             except Exception as exc:
                 source_errors['identity_resolution']=f'{type(exc).__name__}: {exc}'
+        requested_n=max(1,int(task.get('max_candidates',25)))
+        fetch_n = min(60, max(requested_n * 4, 40)) if (isinstance(adhoc_task, dict) and has_constraints) else (min(max(requested_n * 2, 12), 30) if isinstance(adhoc_task, dict) else min(requested_n, 30))
+        target_raw = max(fetch_n, 40) if has_constraints else max(requested_n * 3, 20)
         query_rounds=[str(q).strip() for q in (task.get('query_rounds') or [query]) if str(q).strip()] or [query]
         round_log=[]
         entity_unresolved=bool(isinstance(adhoc_task,dict) and str(task.get('semantic_mode') or '').upper()=='ENTITY_PUBLICATIONS' and not entity_direct)
+        # Always run explicit milestone anchor sub-queries first so landmark papers are never skipped.
+        if not entity_direct and not entity_unresolved and anchor_queries:
+            anc_before=len(raw); anc_counts={}; anc_errors={}
+            for aq in anchor_queries[:2]:
+                for src in ('openalex', 'arxiv'):
+                    if src not in allowed_sources: continue
+                    if src=='arxiv' and not policy.get('allow_preprints',True): continue
+                    before=len(raw)
+                    if src not in attempted: attempted.append(src)
+                    try:
+                        if src=='openalex': raw+=_openalex_search(aq,12,policy,last_checked,'mixed',sort_mode='foundational'); cat_calls+=1
+                        elif src=='arxiv': raw+=_arxiv_search(aq,10,policy,last_checked,'mixed'); cat_calls+=1
+                    except Exception as source_exc:
+                        anc_errors[src]=f'{type(source_exc).__name__}: {source_exc}'
+                    got=len(raw)-before; anc_counts[src]=anc_counts.get(src,0)+got; source_counts[src]=source_counts.get(src,0)+got
+            round_log.append({'round':'anchor','query':' | '.join(anchor_queries[:2]),'sources':anc_counts,'errors':anc_errors,'raw_added':len(raw)-anc_before})
         for round_idx,round_query in enumerate(query_rounds[:3],1):
             if entity_direct or entity_unresolved: break
             round_before=len(raw); round_counts={}; round_errors={}
@@ -3374,15 +3723,17 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
                 before=len(raw)
                 if src not in attempted: attempted.append(src)
                 try:
-                    requested_n=max(1,int(task.get('max_candidates',25))); semantic_filters=list(task.get('semantic_filters') or [])
-                    n=min(max(requested_n*2,12),30) if isinstance(adhoc_task,dict) else min(requested_n,30)
+                    n=fetch_n
                     if src=='pubmed': raw+=_pubmed_search(round_query,n,policy,last_checked,src_category); cat_calls+=2
                     elif src=='europe_pmc': raw+=_europe_pmc_search(round_query,n,policy,last_checked,src_category); cat_calls+=1
                     elif src=='arxiv' and policy.get('allow_preprints',True): raw+=_arxiv_search(round_query,n,policy,last_checked,src_category); cat_calls+=1
-                    elif src=='openalex': raw+=_openalex_search(round_query,min(max(n*2,16),45),policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
+                    elif src=='openalex': raw+=_openalex_search(round_query,min(max(n*2,20),50),policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                     elif src=='crossref': raw+=_crossref_search(round_query,n,policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                     elif src=='semantic_scholar':
-                        if _semantic_scholar_cooldown_remaining()>0: raise RuntimeError(f'rate-limit cooldown active ({_semantic_scholar_cooldown_remaining()}s remaining)')
+                        if _semantic_scholar_cooldown_remaining()>0:
+                            if s2_has_key:
+                                raise RuntimeError(f'rate-limit cooldown active ({_semantic_scholar_cooldown_remaining()}s remaining)')
+                            continue
                         raw+=_semantic_scholar_search(round_query,n,policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                 except Exception as source_exc:
                     key=src if round_idx==1 else f'{src}@round{round_idx}'
@@ -3398,23 +3749,25 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
                     sh['consecutive_failures']=0; sh['last_ok_at']=datetime.now().isoformat(timespec='seconds'); sh['last_results']=got
             round_log.append({'round':round_idx,'query':round_query,'sources':round_counts,'errors':round_errors,'raw_added':len(raw)-round_before})
             # Primary wording wins. Expand only when recall is still clearly thin.
-            if len(raw) >= max(int(task.get('max_candidates',25))*3,20): break
+            if len(raw) >= target_raw: break
         # Tier 2 is marginal-coverage fallback: only call it when Tier 1 did not produce enough raw evidence.
-        target_raw=max(int(task.get('max_candidates',25))*3,20)
         if not entity_direct and not entity_unresolved and len(raw)<target_raw and tier2_sources:
             fallback_query=query_rounds[min(len(round_log),len(query_rounds))-1] if query_rounds else query
             wave_before=len(raw); wave_counts={}; wave_errors={}
             for src in tier2_sources:
                 before=len(raw); attempted.append(src)
                 try:
-                    requested_n=max(1,int(task.get('max_candidates',25))); n=min(max(requested_n*2,12),30) if isinstance(adhoc_task,dict) else min(requested_n,30)
+                    n=fetch_n
                     if src=='pubmed': raw+=_pubmed_search(fallback_query,n,policy,last_checked,src_category); cat_calls+=2
                     elif src=='europe_pmc': raw+=_europe_pmc_search(fallback_query,n,policy,last_checked,src_category); cat_calls+=1
                     elif src=='arxiv' and policy.get('allow_preprints',True): raw+=_arxiv_search(fallback_query,n,policy,last_checked,src_category); cat_calls+=1
-                    elif src=='openalex': raw+=_openalex_search(fallback_query,min(max(n*2,16),45),policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
+                    elif src=='openalex': raw+=_openalex_search(fallback_query,min(max(n*2,20),50),policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                     elif src=='crossref': raw+=_crossref_search(fallback_query,n,policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                     elif src=='semantic_scholar':
-                        if _semantic_scholar_cooldown_remaining()>0: raise RuntimeError(f'rate-limit cooldown active ({_semantic_scholar_cooldown_remaining()}s remaining)')
+                        if _semantic_scholar_cooldown_remaining()>0:
+                            if s2_has_key:
+                                raise RuntimeError(f'rate-limit cooldown active ({_semantic_scholar_cooldown_remaining()}s remaining)')
+                            continue
                         raw+=_semantic_scholar_search(fallback_query,n,policy,last_checked,src_category,sort_mode=search_mode); cat_calls+=1
                 except Exception as source_exc:
                     source_errors[src]=f'{type(source_exc).__name__}: {source_exc}'; wave_errors[src]=source_errors[src]
@@ -3437,7 +3790,7 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
                 if _openalex_candidate_matches_identity(_r,identity): _kept.append(_r)
                 else: identity_rejected+=1
             raw=_kept
-        ded=[]; seen=set()
+        ded=[]; seen=set(); year_rejected=0
         for r in raw:
             doi=(r.get('doi') or '').lower(); nt=_norm_title(r.get('title')); ext=str(r.get('openalex_id') or r.get('external_id') or ''); yr=str(r.get('year') or ''); key=('doi',doi) if doi else (('title',nt) if nt else ('id',r.get('source'),ext))
             # One-off Quick Search is a retrieval tool, not only a new-paper detector.
@@ -3445,6 +3798,14 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
             # Saved/scheduled Watch Tasks still suppress previously seen candidates.
             seen_before = (doi in existing_dois or nt in existing_titles)
             if not nt or key in seen or doi in library_dois or nt in library_titles or (seen_before and not isinstance(adhoc_task,dict)): continue
+            # Hard deterministic year gating when year bounds are present.
+            if year_from is not None or year_to is not None:
+                m_y = re.search(r'(\d{4})', yr)
+                if m_y:
+                    y_int = int(m_y.group(1))
+                    if (year_from is not None and y_int < year_from) or (year_to is not None and y_int > year_to):
+                        year_rejected += 1
+                        continue
             seen.add(key); r['id']=_candidate_id(r['source'],r.get('external_id',''),r['title']); r['watch_task_id']=tid; r['watch_task_name']=name; r['local_score']=_local_keyword_score(r,query)
             jb=_journal_adjust(r,policy)
             if jb is None: continue
@@ -3481,10 +3842,14 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
         else:
             ded.sort(key=lambda x:x['local_score'],reverse=True)
         unique_count=len(ded)
-        max_llm=min(int((cfg.get('limits') or {}).get('max_llm_screenings_per_day',30)),len(ded)); ded=ded[:max_llm]
+        configured_llm_cap = int((cfg.get('limits') or {}).get('max_llm_screenings_per_day',30))
+        effective_llm_cap = max(configured_llm_cap, 40) if (isinstance(adhoc_task, dict) and has_constraints) else configured_llm_cap
+        max_llm=min(effective_llm_cap,len(ded)); ded=ded[:max_llm]
         threshold=int(task.get('threshold',80)); instructions=str(task.get('instructions') or '').strip(); semantic_plan=task.get('semantic_plan') if isinstance(task.get('semantic_plan'),dict) else {}; screen_instruction=('Search query: '+query)+(('\nSelection instructions: '+instructions) if instructions else '')+(('\nStructured search intent: '+json.dumps(semantic_plan,ensure_ascii=False)) if semantic_plan else '')
+        if year_from is not None or year_to is not None:
+            screen_instruction += f"\nHARD YEAR CONSTRAINT: {year_from or ''}-{year_to or ''}"
         try:
-            scored=_screen_candidates_with_llm(ded,'mixed',threshold,screen_instruction)
+            scored=_screen_candidates_with_llm(ded,'mixed',threshold,screen_instruction,search_mode=search_mode)
         except Exception as screen_exc:
             source_errors['screening']=f'{type(screen_exc).__name__}: {screen_exc}'
             # Retrieval remains usable when the screening model is unavailable. Preserve local order.
@@ -3505,10 +3870,11 @@ def run_watch_once(force=False, only_task_id=None, adhoc_task=None):
             if not _nt or _k in _final_seen: continue
             _final_seen.add(_k); _final.append(_r)
         scored=_final
+        filtered_out_count = max(0, len(ded) - len(scored)) + year_rejected
         found=scored[:int(task.get('max_candidates',25))]
         for x in found: x['watch_task_id']=tid; x['watch_task_name']=name; x['category']=x.get('light_classification') or 'other'
         all_new+=found; now=datetime.now().isoformat(timespec='seconds')
-        logrow={'ts':now,'mode':'quick' if isinstance(adhoc_task,dict) else ('manual' if force else 'scheduled'),'query':query,'sources':source_counts,'source_errors':source_errors,'attempted_sources':attempted,'raw':len(raw),'identity_confirmed':len(raw),'unique':unique_count,'screened':len(ded),'recommended':len(found),'source_requests':cat_calls,'query_rounds':round_log,'identity_rejected':identity_rejected,'resolved_author':((identity or {}).get('author') or {}).get('display_name',''),'openalex_author_id':(identity or {}).get('openalex_author_id',''),'entity_resolution':entity_resolution or {},'entity_direct':entity_direct,'metadata_reconciled':sum(1 for _r in raw if int(_r.get('metadata_source_count') or 1)>1),'metadata_conflicts':sum(1 for _r in raw if _r.get('metadata_conflicts')),'source_routing':routing}
+        logrow={'ts':now,'mode':'quick' if isinstance(adhoc_task,dict) else ('manual' if force else 'scheduled'),'query':query,'sources':source_counts,'source_errors':source_errors,'attempted_sources':attempted,'raw':len(raw),'identity_confirmed':len(raw),'unique':unique_count,'screened':len(ded),'recommended':len(found),'filtered_out_by_constraints':filtered_out_count,'year_rejected':year_rejected,'source_requests':cat_calls,'query_rounds':round_log,'identity_rejected':identity_rejected,'resolved_author':((identity or {}).get('author') or {}).get('display_name',''),'openalex_author_id':(identity or {}).get('openalex_author_id',''),'entity_resolution':entity_resolution or {},'entity_direct':entity_direct,'metadata_reconciled':sum(1 for _r in raw if int(_r.get('metadata_source_count') or 1)>1),'metadata_conflicts':sum(1 for _r in raw if _r.get('metadata_conflicts')),'source_routing':routing}
         if not isinstance(adhoc_task,dict):
             state['tasks'][tid]={'name':name,'last_checked':now,'next_check':_next_check(now,task.get('frequency','daily')),'frequency':task.get('frequency','daily'),'new_candidates':len(found),'source_requests':cat_calls,'query_rounds':round_log,'identity_rejected':identity_rejected,'resolved_author':((identity or {}).get('author') or {}).get('display_name',''),'openalex_author_id':(identity or {}).get('openalex_author_id',''),'entity_resolution':entity_resolution or {},'entity_direct':entity_direct,'metadata_reconciled':sum(1 for _r in raw if int(_r.get('metadata_source_count') or 1)>1),'metadata_conflicts':sum(1 for _r in raw if _r.get('metadata_conflicts')),'source_routing':routing}
             _watch_task_log(state,tid,logrow)
@@ -3598,7 +3964,7 @@ def _download_candidate_pdf(cand):
     candidates=[]
     for u in _candidate_pdf_urls(cand): candidates.append({'source':str(cand.get('source') or 'source API'),'url':u,'version':'','license':''})
     candidates += pdf_oa_candidates(meta,contact)
-    path,_=pdf_download_candidates(meta,candidates,_download_dir())
+    path,_=pdf_download_candidates(meta,candidates,_download_dir(),timeout=15)
     return path
 
 def _attach_local_pdf_best_effort(agent,parent_key,path):
@@ -3629,98 +3995,319 @@ def _auto_analyze_after_accept(item_key):
             time.sleep(2)
     threading.Thread(target=worker,daemon=True).start()
 
+
+_accept_bg_lock = threading.Lock()
+_watch_file_lock = threading.Lock()
+_accept_bg_queue = []
+_accept_bg_worker_running = False
+_accept_bg_state = {
+    'active': False,
+    'batch_id': '',
+    'total': 0,
+    'done': 0,
+    'recovered_pdfs': 0,
+    'enriched': 0,
+    'message': '',
+    'finished_at': '',
+}
+
+
+def _accept_bg_snapshot():
+    with _accept_bg_lock:
+        return dict(_accept_bg_state)
+
+
+def _accept_candidate_fast(cand, lib, settings=None):
+    """Commit an accepted Watch candidate straight into local SQLite (00_Inbox) without network I/O."""
+    st = settings if isinstance(settings, dict) else read_settings()
+    inbox = lib.get_inbox_key(st)
+    tags = ['watch-agent', 'watch-' + str(cand.get('category', 'candidate'))]
+    for rp in (cand.get('recommended_collections') or [])[:3]:
+        tags.append('agent-rec:' + str(rp)[:80])
+    meta = {
+        'title': cand.get('title', 'Untitled'),
+        'year': cand.get('year', ''),
+        'published': cand.get('year', ''),
+        'journal': cand.get('journal', ''),
+        'doi': cand.get('doi', ''),
+        'url': cand.get('url', ''),
+        'abstract': cand.get('abstract', ''),
+        'authors': cand.get('authors', []),
+    }
+    item, is_dup = lib.add_item(
+        meta,
+        collection_keys=[inbox] if inbox else [],
+        tags=tags,
+        source_origin='watch',
+        deduplicate=True,
+        settings=st,
+    )
+    cand['status'] = 'accepted'
+    cand['accepted_at'] = datetime.now().isoformat(timespec='seconds')
+    cand['item_key'] = item['key']
+    for _k in ('score', 'local_score', 'library_affinity', 'journal_bonus', 'reason'):
+        cand.pop(_k, None)
+    return item['key'], is_dup
+
+
+def _process_one_accept_enrichment(pair, auto_download_pdf, settings):
+    """Network worker task for one accepted paper (metadata enrichment + OA PDF download)."""
+    cid = pair.get('cid', '')
+    item_key = pair.get('item_key', '')
+    cand = dict(pair.get('cand') or {})
+    enriched_patch = {}
+    pdf_path = None
+    try:
+        if not str(cand.get('abstract') or '').strip() or not str(cand.get('doi') or '').strip():
+            found = enrich_metadata(str(cand.get('title') or ''), str(cand.get('doi') or ''))
+            if isinstance(found, dict):
+                if not str(cand.get('abstract') or '').strip() and found.get('abstract'):
+                    enriched_patch['abstract'] = str(found['abstract'])
+                if not str(cand.get('doi') or '').strip() and found.get('doi'):
+                    enriched_patch['doi'] = str(found['doi'])
+                if not str(cand.get('pmid') or '').strip() and found.get('pmid'):
+                    enriched_patch['pmid'] = str(found['pmid'])
+                if not str(cand.get('journal') or '').strip() and found.get('journal'):
+                    enriched_patch['journal'] = str(found['journal'])
+                if enriched_patch:
+                    cand.update(enriched_patch)
+    except Exception:
+        pass
+    if auto_download_pdf:
+        try:
+            pdf_path = _download_candidate_pdf(cand)
+        except Exception:
+            pdf_path = None
+    token_est = _pdf_text_token_estimate(pdf_path) if pdf_path else 0
+    return {
+        'cid': cid,
+        'item_key': item_key,
+        'enriched_patch': enriched_patch,
+        'pdf_path': str(pdf_path) if pdf_path else '',
+        'token_est': token_est,
+    }
+
+
+def _accept_enrichment_worker():
+    global _accept_bg_worker_running
+    try:
+        while True:
+            with _accept_bg_lock:
+                if not _accept_bg_queue:
+                    _accept_bg_worker_running = False
+                    return
+                batch = list(_accept_bg_queue)
+                _accept_bg_queue.clear()
+                batch_id = uuid.uuid4().hex[:10]
+                _accept_bg_state.update({
+                    'active': True,
+                    'batch_id': batch_id,
+                    'total': len(batch),
+                    'done': 0,
+                    'recovered_pdfs': 0,
+                    'enriched': 0,
+                    'message': f"Enriching & fetching PDFs 0/{len(batch)}...",
+                })
+            settings = read_settings()
+            auto_cfg = settings.get('automation') or {}
+            auto_download_pdf = bool(auto_cfg.get('auto_download_pdf', True))
+            auto_summary = bool(auto_cfg.get('auto_summary_after_accept', True))
+            lib = _lib()
+            threshold = _long_paper_threshold()
+            db_updates = []
+            attached_keys = []
+            touched_keys = []
+            cand_updates = {}
+            done_count = 0
+            pdf_count = 0
+            enrich_count = 0
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(_process_one_accept_enrichment, pair, auto_download_pdf, settings) for pair in batch]
+                for fut in futures:
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = None
+                    done_count += 1
+                    if res:
+                        cid = res['cid']
+                        item_key = res['item_key']
+                        touched_keys.append(item_key)
+                        patch = res.get('enriched_patch') or {}
+                        attached = False
+                        pdf_str = res.get('pdf_path') or ''
+                        token_est = int(res.get('token_est') or 0)
+                        if patch:
+                            try:
+                                cur = lib.get_item(item_key)
+                                if cur:
+                                    safe_patch = {k: v for k, v in patch.items() if v and not str(cur.get(k) or '').strip()}
+                                    if safe_patch:
+                                        lib.update_item(item_key, safe_patch)
+                                        enrich_count += 1
+                            except Exception:
+                                pass
+                        if pdf_str:
+                            try:
+                                cur = lib.get_item(item_key)
+                                if cur and not cur.get('has_pdf'):
+                                    attached, _ = _attach_local_pdf_best_effort(lib, item_key, Path(pdf_str))
+                                    if attached:
+                                        pdf_count += 1
+                                        if auto_summary and token_est < threshold:
+                                            attached_keys.append(item_key)
+                            except Exception:
+                                attached = False
+                        cand_updates[cid] = {
+                            'local_pdf': pdf_str,
+                            'pdf_attached': bool(attached),
+                            'pdf_token_estimate': token_est,
+                            'long_paper_threshold': threshold,
+                        }
+                        if patch.get('abstract'):
+                            cand_updates[cid]['abstract'] = patch['abstract']
+                        if patch.get('doi'):
+                            cand_updates[cid]['doi'] = patch['doi']
+                    with _accept_bg_lock:
+                        _accept_bg_state.update({
+                            'done': done_count,
+                            'recovered_pdfs': pdf_count,
+                            'enriched': enrich_count,
+                            'message': f"Enriching & fetching PDFs {done_count}/{len(batch)}...",
+                        })
+
+            if cand_updates:
+                with _watch_file_lock:
+                    rows = _json_read(WATCH_CANDIDATES_FILE, [])
+                    for row in rows:
+                        upd = cand_updates.get(row.get('id'))
+                        if upd:
+                            row.update(upd)
+                    _json_write(WATCH_CANDIDATES_FILE, rows)
+
+            try:
+                _refresh_dashboard_snapshot(sync_mirror=True)
+            except Exception:
+                pass
+            unique_touched = list(dict.fromkeys(k for k in touched_keys if k))
+            if unique_touched:
+                _schedule_local_index(only_keys=unique_touched)
+            if auto_summary and attached_keys:
+                _auto_analyze_after_accept(attached_keys[0])
+
+            summary = f"Accepted batch ready: {enrich_count} enriched, {pdf_count} PDF(s) attached."
+            with _accept_bg_lock:
+                if not _accept_bg_queue:
+                    _accept_bg_state.update({
+                        'active': False,
+                        'done': done_count,
+                        'recovered_pdfs': pdf_count,
+                        'enriched': enrich_count,
+                        'message': summary,
+                        'finished_at': datetime.now().isoformat(timespec='seconds'),
+                    })
+                    _accept_bg_worker_running = False
+                    return
+    except Exception:
+        with _accept_bg_lock:
+            _accept_bg_state.update({
+                'active': False,
+                'message': 'Background enrichment encountered an error.',
+                'finished_at': datetime.now().isoformat(timespec='seconds'),
+            })
+            _accept_bg_worker_running = False
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nACCEPT ENRICHMENT ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+
+
+def _enqueue_post_accept_enrichment(accepted_pairs):
+    global _accept_bg_worker_running
+    if not accepted_pairs:
+        return
+    with _accept_bg_lock:
+        _accept_bg_queue.extend(accepted_pairs)
+        _accept_bg_state['active'] = True
+        total_pending = len(_accept_bg_queue) if not _accept_bg_worker_running else max(_accept_bg_state.get('total', 0), len(_accept_bg_queue))
+        if not _accept_bg_worker_running:
+            _accept_bg_state.update({
+                'total': total_pending,
+                'done': 0,
+                'recovered_pdfs': 0,
+                'enriched': 0,
+                'message': f"Enriching & fetching PDFs 0/{total_pending}...",
+            })
+            _accept_bg_worker_running = True
+            threading.Thread(target=_accept_enrichment_worker, daemon=True).start()
+
+
 @app.post('/watch/candidate/<cid>/accept')
 def watch_accept_api(cid):
-    rows = _json_read(WATCH_CANDIDATES_FILE, [])
-    cand = next((x for x in rows if x.get('id') == cid), None)
-    if not cand:
-        return jsonify(ok=False, message='Candidate not found'), 404
-    data = request.get_json(silent=True) or {}
-    confirmed = bool(data.get('confirm_long', False))
-    try:
-        auto_cfg = read_settings().get('automation') or {}
-        pdf = _download_candidate_pdf(cand) if auto_cfg.get('auto_download_pdf', True) else None
-        token_est = _pdf_text_token_estimate(pdf) if pdf else 0
-        threshold = _long_paper_threshold()
-        cand['pdf_token_estimate'] = token_est
-        cand['long_paper_threshold'] = threshold
-        _json_write(WATCH_CANDIDATES_FILE, rows)
-        if pdf and token_est >= threshold and not confirmed:
-            return jsonify(
-                ok=False,
-                warning='long_paper',
-                requires_confirmation=True,
-                message=f'Long paper warning: estimated {token_est/1000:.0f}K text tokens. This is in roughly the longest 20% of papers and automatic full Summary may use substantially more tokens.',
-                estimated_tokens=token_est,
-                threshold_tokens=threshold,
-            ), 409
-
-        lib = _lib()
-        inbox = lib.get_inbox_key(read_settings())
-        tags = ['watch-agent', 'watch-' + str(cand.get('category', 'candidate'))]
-        for rp in (cand.get('recommended_collections') or [])[:3]:
-            tags.append('agent-rec:' + str(rp)[:80])
-        meta = {
-            'title': cand.get('title', 'Untitled'),
-            'year': cand.get('year', ''),
-            'published': cand.get('year', ''),
-            'journal': cand.get('journal', ''),
-            'doi': cand.get('doi', ''),
-            'url': cand.get('url', ''),
-            'abstract': cand.get('abstract', ''),
-            'authors': cand.get('authors', []),
-        }
-        item, is_dup = lib.add_item(
-            meta,
-            collection_keys=[inbox] if inbox else [],
-            tags=tags,
-            source_origin='watch',
-            deduplicate=True,
-            settings=read_settings(),
-        )
-        parent_key = item['key']
-        attached, attach_detail = _attach_local_pdf_best_effort(lib, parent_key, pdf) if parent_key and pdf else (False, 'no PDF or parent key')
-        cand['status'] = 'accepted'
-        cand['accepted_at'] = datetime.now().isoformat(timespec='seconds')
-        for _k in ('score', 'local_score', 'library_affinity', 'journal_bonus', 'reason'):
-            cand.pop(_k, None)
-        cand['local_pdf'] = str(pdf) if pdf else ''
-        cand['pdf_attached'] = attached
-        _json_write(WATCH_CANDIDATES_FILE, rows)
-        _refresh_dashboard_snapshot()
-        if pdf and attached and parent_key and auto_cfg.get('auto_summary_after_accept', True):
-            _auto_analyze_after_accept(parent_key)
-        suffix = (' · PDF downloaded' + (' and attached · Summary queued' if attached else ' to downloads/') if pdf else ' · no public PDF found; you can upload a PDF or run recovery later')
-        if is_dup:
-            suffix = ' (merged with existing paper)' + suffix
-        return jsonify(
-            ok=True,
-            message='Accepted to Inbox' + suffix,
-            item_key=parent_key,
-            duplicate=is_dup,
-            pdf=str(pdf) if pdf else None,
-            attached=attached,
-            summary_queued=bool(pdf and attached and parent_key),
-            estimated_tokens=token_est,
-            attachment_detail=attach_detail,
-        )
-    except Exception as exc:
-        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+    with _watch_file_lock:
+        rows = _json_read(WATCH_CANDIDATES_FILE, [])
+        cand = next((x for x in rows if x.get('id') == cid), None)
+        if not cand:
+            return jsonify(ok=False, message='Candidate not found'), 404
+        try:
+            lib = _lib()
+            settings = read_settings()
+            parent_key, is_dup = _accept_candidate_fast(cand, lib, settings=settings)
+            _json_write(WATCH_CANDIDATES_FILE, rows)
+            cand_copy = dict(cand)
+        except Exception as exc:
+            return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+    _refresh_dashboard_snapshot(sync_mirror=False)
+    _enqueue_post_accept_enrichment([{'cid': cid, 'item_key': parent_key, 'cand': cand_copy}])
+    suffix = ' (merged with existing paper)' if is_dup else ''
+    return jsonify(
+        ok=True,
+        message='Accepted to Inbox' + suffix + ' · enriching metadata & PDFs in background',
+        item_key=parent_key,
+        duplicate=is_dup,
+        enrichment_queued=True,
+    )
 
 
 @app.post('/watch/batch')
 def watch_batch_api():
     data=request.get_json(silent=True) or {}; ids=list(dict.fromkeys(data.get('ids') or [])); action=str(data.get('action') or '')
     if action not in ('accept','maybe','reject') or not ids:return jsonify(ok=False,message='ids and valid action required'),400
+    if action == 'accept':
+        accepted_pairs = []
+        errors = []
+        lib = _lib()
+        settings = read_settings()
+        with _watch_file_lock:
+            rows = _json_read(WATCH_CANDIDATES_FILE, [])
+            by_id = {x.get('id'): x for x in rows if x.get('id')}
+            for cid in ids:
+                cand = by_id.get(cid)
+                if not cand:
+                    errors.append({'id': cid, 'error': 'Candidate not found'})
+                    continue
+                try:
+                    parent_key, _is_dup = _accept_candidate_fast(cand, lib, settings=settings)
+                    accepted_pairs.append({'cid': cid, 'item_key': parent_key, 'cand': dict(cand)})
+                except Exception as exc:
+                    errors.append({'id': cid, 'error': str(exc)})
+            if accepted_pairs:
+                _json_write(WATCH_CANDIDATES_FILE, rows)
+        if accepted_pairs:
+            _refresh_dashboard_snapshot(sync_mirror=False)
+            _enqueue_post_accept_enrichment(accepted_pairs)
+        msg = f'Accepted {len(accepted_pairs)} paper(s) to Inbox · enriching metadata & PDFs in background' if accepted_pairs else 'No candidates accepted'
+        return jsonify(ok=not errors, processed=len(accepted_pairs), errors=errors, enrichment_queued=bool(accepted_pairs), message=msg)
+
     done=[]; errors=[]
     for cid in ids:
         try:
-            if action=='accept':
-                with app.test_request_context(): resp=watch_accept_api(cid)
-            elif action=='maybe':
-                with app.test_request_context(): resp=watch_maybe_api(cid)
+            if action=='maybe':
+                with app.test_request_context(): watch_maybe_api(cid)
             else:
-                with app.test_request_context(): resp=watch_reject_api(cid)
+                with app.test_request_context(): watch_reject_api(cid)
             done.append(cid)
         except Exception as e: errors.append({'id':cid,'error':str(e)})
     return jsonify(ok=not errors,processed=len(done),errors=errors,message=f'{action.title()}: {len(done)} processed')
@@ -3771,7 +4358,9 @@ def related_papers(item_key):
         # Local recall is intentionally permissive; the LLM is the precision stage.
         vec_scores={}
         try:
-            vec_scores=search_local_embeddings(query,candidate_keys=list(items.keys()),limit=40,local_llm_cfg=_local_llm_cfg())
+            _lcfg=_local_llm_cfg()
+            ensure_scope_embeddings(cache,candidate_keys=list(items.keys()),local_llm_cfg=_lcfg)
+            vec_scores=search_local_embeddings(query,candidate_keys=list(items.keys()),limit=40,local_llm_cfg=_lcfg)
         except Exception:
             vec_scores={}
         rows,stats=knowledge_retrieve(cache,query,limit=18,threshold=0,vector_scores=vec_scores)
@@ -3946,12 +4535,15 @@ def dashboard():
 def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
-        STATIC_DIR / 'app.css', STATIC_DIR / 'js' / 'core.js', BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py', BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'bib_io.py', BASE_DIR / 'core' / 'local_llm.py'
+        STATIC_DIR / 'app.css', STATIC_DIR / 'js' / 'core.js', STATIC_DIR / 'js' / 'roadmap.js',
+        BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py',
+        BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'bib_io.py',
+        BASE_DIR / 'core' / 'local_llm.py', BASE_DIR / 'core' / 'roadmap_service.py',
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

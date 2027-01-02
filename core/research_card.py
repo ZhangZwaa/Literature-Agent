@@ -194,18 +194,65 @@ def _resolve_renamed_root(path, roots_by_prefix):
     return path
 
 
+_SCORE_SUFFIX_PATTERNS = [
+    re.compile(r"^(.*?)\s*\(\s*(?:fit\s*:?\s*)?(\d{1,3})\s*%\s*\)\s*$", re.I),
+    re.compile(r"^(.*?)\s*[\-|]\s*(?:fit\s*:?\s*)?(\d{1,3})\s*%\s*$", re.I),
+    re.compile(r"^(.*?)\s+(\d{1,3})\s*%\s*$"),
+]
+
+
+def _extract_path_and_score(raw):
+    """Extract (normalized_path, optional_int_score_0_100) from a recommendation entry."""
+    s = str(raw or "").strip()
+    if not s or _is_none_value(s):
+        return "", None
+    score = None
+    for pat in _SCORE_SUFFIX_PATTERNS:
+        m = pat.match(s)
+        if m:
+            cand_path = m.group(1).strip()
+            try:
+                val = int(m.group(2))
+            except Exception:
+                val = None
+            if cand_path and val is not None and 0 <= val <= 100:
+                s = cand_path
+                score = val
+                break
+    return _norm_folder_path(s), score
+
+
+def _split_rec_entries_with_scores(raw):
+    """Split one recommendation field value into discrete (path, score) pairs."""
+    s = str(raw or "").strip()
+    if _is_none_value(s):
+        return []
+    chunks = []
+    for line in re.split(r"[\r\n;]+", s):
+        line = line.strip()
+        if not line or _is_none_value(line):
+            continue
+        sub_parts = re.split(r"\s+(?=\d{2}_[A-Za-z0-9])", line)
+        for sp in sub_parts:
+            p, sc = _extract_path_and_score(sp)
+            if p and not _is_none_value(p):
+                chunks.append((p, sc))
+    return chunks
+
+
 def parse_filing_recommendations(raw_text, existing_catalog=None):
     """Parse [Recommended Collection] into verified depth >= 2 subfolders and new suggestions.
 
     Strictly rejects bare top-level (depth-1) roots from both existing and suggested_new,
-    treats NONE / None / N/A as empty, and preserves compatibility with legacy cards.
+    treats NONE / None / N/A as empty, extracts optional fit percentages (0-100), sorts
+    candidates descending by score, and preserves compatibility with legacy unscored cards.
     """
     if isinstance(raw_text, dict):
         text = str(raw_text.get("recommended_collection") or "").strip()
     else:
         text = str(raw_text or "").strip()
     if not text:
-        return {"existing": [], "suggested_new": [], "is_legacy": False}
+        return {"existing": [], "suggested_new": [], "suggested_new_scored": [], "is_legacy": False}
 
     by_path_lower, roots_by_prefix = _build_catalog_lookup(existing_catalog)
     has_catalog = existing_catalog is not None
@@ -226,34 +273,55 @@ def parse_filing_recommendations(raw_text, existing_catalog=None):
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     has_structured = any(
-        re.match(r"^(?:existing\s+folder|new\s+folder\s+suggestion)\s*:", ln, re.I)
+        re.match(r"^(?:existing\s+folders?|new\s+folder\s+suggestions?)\s*:", ln, re.I)
         for ln in lines
     )
 
     existing_out = []
-    seen_existing = set()
+    existing_idx = {}
     new_out = []
-    seen_new = set()
+    new_idx = {}
 
-    def add_existing(entry):
+    def add_existing(entry, score=None):
         path_val = _norm_folder_path(entry.get("path") or "")
         if _path_depth(path_val) < 2:
             return
         ident = entry["key"] or path_val.lower()
-        if ident not in seen_existing and len(existing_out) < 2:
-            seen_existing.add(ident)
-            existing_out.append({"key": entry["key"], "path": path_val})
+        if ident in existing_idx:
+            cur = existing_out[existing_idx[ident]]
+            if score is not None and (cur.get("score") is None or score > cur["score"]):
+                cur["score"] = score
+            return
+        if len(existing_out) >= 8:
+            return
+        item = {"key": entry["key"], "path": path_val}
+        if score is not None:
+            item["score"] = score
+        existing_idx[ident] = len(existing_out)
+        existing_out.append(item)
 
-    def add_new(path_str):
+    def add_new(path_str, score=None):
         norm = _norm_folder_path(path_str)
         if not norm or _is_none_value(norm) or _path_depth(norm) < 2:
             return
         resolved = _resolve_renamed_root(norm, roots_by_prefix) if roots_by_prefix else norm
         if _path_depth(resolved) < 2:
             return
-        if resolved.lower() not in seen_new and len(new_out) < 2:
-            seen_new.add(resolved.lower())
-            new_out.append(resolved)
+        low = resolved.lower()
+        if low in new_idx:
+            cur = new_out[new_idx[low]]
+            if score is not None and (cur.get("score") is None or score > cur["score"]):
+                cur["score"] = score
+            return
+        if len(new_out) >= 5:
+            return
+        new_idx[low] = len(new_out)
+        new_out.append({"path": resolved, "score": score})
+
+    def _sort_scored(items):
+        if any(x.get("score") is not None for x in items):
+            items.sort(key=lambda x: (x.get("score") is not None, x.get("score") if x.get("score") is not None else -1), reverse=True)
+        return items
 
     if has_structured:
         raw_existing = []
@@ -266,61 +334,72 @@ def parse_filing_recommendations(raw_text, existing_catalog=None):
                 mode = "existing"
                 val = m_ex.group(1).strip()
                 if val and not _is_none_value(val):
-                    raw_existing.extend(_split_rec_entries(val))
+                    raw_existing.extend(_split_rec_entries_with_scores(val))
             elif m_nw:
                 mode = "new"
                 val = m_nw.group(1).strip()
                 if val and not _is_none_value(val):
-                    raw_new.extend(_split_rec_entries(val))
+                    raw_new.extend(_split_rec_entries_with_scores(val))
             elif mode == "existing" and not _is_none_value(ln):
-                raw_existing.extend(_split_rec_entries(ln))
+                raw_existing.extend(_split_rec_entries_with_scores(ln))
             elif mode == "new" and not _is_none_value(ln):
-                raw_new.extend(_split_rec_entries(ln))
+                raw_new.extend(_split_rec_entries_with_scores(ln))
 
-        for cand in raw_existing:
+        for cand, sc in raw_existing:
             if _path_depth(cand) < 2:
                 continue
             if has_catalog:
                 hit = match_existing(cand)
                 if hit:
-                    add_existing(hit)
+                    add_existing(hit, sc)
                 elif not raw_new:
                     # Demote hallucinated non-existent subfolder path out of existing.
-                    add_new(cand)
+                    add_new(cand, sc)
             else:
-                add_existing({"key": "", "path": _norm_folder_path(cand)})
+                add_existing({"key": "", "path": _norm_folder_path(cand)}, sc)
 
-        for cand in raw_new:
+        for cand, sc in raw_new:
             if _path_depth(cand) < 2:
                 continue
             hit = match_existing(cand)
             if hit:
-                add_existing(hit)
+                add_existing(hit, sc)
             else:
-                add_new(cand)
-                break
+                add_new(cand, sc)
 
+        _sort_scored(existing_out)
+        _sort_scored(new_out)
         return {
             "existing": existing_out,
-            "suggested_new": new_out[:1],
+            "suggested_new": [x["path"] for x in new_out],
+            "suggested_new_scored": [
+                {"path": x["path"], "score": x["score"]} if x["score"] is not None else {"path": x["path"]}
+                for x in new_out
+            ],
             "is_legacy": False,
         }
 
     # Legacy card fallback: classify each depth >= 2 path against the real folder catalog.
-    for cand in _split_rec_entries(text):
+    for cand, sc in _split_rec_entries_with_scores(text):
         if _path_depth(cand) < 2:
             continue
         hit = match_existing(cand)
         if hit:
-            add_existing(hit)
+            add_existing(hit, sc)
         elif not has_catalog:
-            add_existing({"key": "", "path": _norm_folder_path(cand)})
+            add_existing({"key": "", "path": _norm_folder_path(cand)}, sc)
         else:
-            add_new(cand)
+            add_new(cand, sc)
 
+    _sort_scored(existing_out)
+    _sort_scored(new_out)
     return {
         "existing": existing_out,
-        "suggested_new": new_out,
+        "suggested_new": [x["path"] for x in new_out],
+        "suggested_new_scored": [
+            {"path": x["path"], "score": x["score"]} if x["score"] is not None else {"path": x["path"]}
+            for x in new_out
+        ],
         "is_legacy": True,
     }
 

@@ -75,15 +75,42 @@ function mathEsc(value){
   s=s.replace(/https?:\/\/[^\s<>"'()]+(?:\([^\s<>"']*\)[^\s<>"'()]*)*/g,(u)=>{
     const idx=urls.length;urls.push(u);return `\x00URL${idx}\x00`;
   });
+  for(let i=0;i<2;i++){
+    s=s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,(_,a,b)=>{
+      const sa=a.trim(),sb=b.trim();
+      const fa=/^[A-Za-z0-9α-ωΑ-Ω._-]+$/.test(sa)?sa:`(${sa})`;
+      const fb=/^[A-Za-z0-9α-ωΑ-Ω._-]+$/.test(sb)?sb:`(${sb})`;
+      return `${fa}/${fb}`;
+    });
+  }
   s=_applyLatexSymbols(s);
   s=_unwrapMathDelimiters(s);
-  // Safe HTML subscripts/superscripts without breaking snake_case identifiers like Data_Curation.
+  // Safe HTML subscripts/superscripts without breaking snake_case identifiers like Data_Curation or Cortex_5.
   s=s.replace(/([A-Za-z0-9α-ωΑ-Ω\)\]]|<\/sup>)_\{([^{}\n]+)\}/g,'$1<sub>$2</sub>');
   s=s.replace(/([A-Za-z0-9α-ωΑ-Ω\)\]]|<\/sub>)\^\{([^{}\n]+)\}/g,'$1<sup>$2</sup>');
   s=s.replace(/(?<![A-Za-z0-9_])([A-Za-zα-ωΑ-Ω]|<\/sup>)_([α-ωΑ-Ω])(?![A-Za-z0-9_])/g,'$1<sub>$2</sub>');
   s=s.replace(/(?<![A-Za-z0-9_])([A-Za-zα-ωΑ-Ω]|<\/sup>)_([A-Za-z0-9]{1,2})(?![A-Za-z0-9_])/g,'$1<sub>$2</sub>');
   s=s.replace(/([A-Za-z0-9α-ωΑ-Ω\)\]]|<\/sub>)\^([A-Za-z0-9α-ωΑ-Ω⊤⊥+\-]{1,3})(?![A-Za-z0-9_])/g,'$1<sup>$2</sup>');
+  for(let i=0;i<2;i++){
+    s=s.replace(/√\[([^\[\]\n]+)\]\{([^{}\n]+)\}/g,'<span class="math-sqrt"><sup class="math-root-idx">$1</sup>√<span class="math-radicand">$2</span></span>');
+    s=s.replace(/√\{([^{}\n]+)\}/g,'<span class="math-sqrt">√<span class="math-radicand">$1</span></span>');
+  }
   s=s.replace(/\x00URL(\d+)\x00/g,(_,i)=>urls[Number(i)]||'');
+  return s;
+}
+function applyInlineEmphasis(htmlStr){
+  let s=String(htmlStr||'');
+  const tags=[];
+  const stash=(m)=>{const idx=tags.length;tags.push(m);return `\x00TAG${idx}\x00`;};
+  // Stash anchor elements and existing HTML tags so math/link markup is never corrupted.
+  s=s.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi,stash);
+  s=s.replace(/<[^>]+>/g,stash);
+  s=s.replace(/\*\*([^*\n]+?)\*\*/g,'<strong>$1</strong>');
+  // Single-asterisk italic only with non-space inner edges; never treat _..._ as italic.
+  s=s.replace(/(^|[^\w*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?![\w*])/g,'$1<em>$2</em>');
+  for(let i=0;i<2;i++){
+    s=s.replace(/\x00TAG(\d+)\x00/g,(_,idx)=>tags[Number(idx)]||'');
+  }
   return s;
 }
 function _splitTrailingUrlPunct(url){
@@ -113,20 +140,18 @@ function formatCardBody(text){
     if(!u)return rawUrl;
     return stashLink(`<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`)+trail;
   });
-  // Markdown bold
-  s=s.replace(/\*\*([^*\n]+?)\*\*/g,'<strong>$1</strong>');
-  // Group consecutive bullet lines into <ul><li>...</li></ul> and paragraphs into <p>.
+  // Group consecutive bullet lines into <ul><li>...</li></ul> and apply inline emphasis after bullets.
   const lines=s.split(/\r?\n/);
   const out=[];
   let bullets=[],para=[];
   const flushBullets=()=>{
     if(!bullets.length)return;
-    out.push('<ul class="rcBulletList">'+bullets.map(b=>`<li>${b}</li>`).join('')+'</ul>');
+    out.push('<ul class="rcBulletList">'+bullets.map(b=>`<li>${applyInlineEmphasis(b)}</li>`).join('')+'</ul>');
     bullets=[];
   };
   const flushPara=()=>{
     if(!para.length)return;
-    out.push('<p class="rcPara">'+para.join('<br>')+'</p>');
+    out.push('<p class="rcPara">'+para.map(ln=>applyInlineEmphasis(ln)).join('<br>')+'</p>');
     para=[];
   };
   for(const rawLine of lines){
@@ -135,7 +160,7 @@ function formatCardBody(text){
     const bm=line.match(/^(?:[-*•])\s+(.+)$/);
     if(bm){flushPara();bullets.push(bm[1]);continue}
     flushBullets();
-    para.push(rawLine.trim());
+    para.push(line);
   }
   flushBullets();flushPara();
   return out.join('').replace(/\x00LINK(\d+)\x00/g,(_,i)=>links[Number(i)]||'');
@@ -158,7 +183,7 @@ function stripPriority(v){return String(v||'').replace(/\s*\|\s*Priority\s*:\s*[
 
 function closeModal(id){document.getElementById(id).style.display='none'}
 function openModal(id){document.getElementById(id).style.display='flex'}
-let _toastTimer=null,_jobSeenInit=false,_jobWasRunning=false,_lastNotifiedFinishedAt='';
+let _toastTimer=null,_jobSeenInit=false,_jobWasRunning=false,_lastNotifiedFinishedAt='',_acceptBgSeenInit=false,_acceptBgWasActive=false,_lastAcceptNotifiedAt='';
 function showToast(message,type='info'){
   const el=document.getElementById('toastBanner'),tx=document.getElementById('toastText');
   if(!el||!tx)return;
@@ -175,7 +200,7 @@ function dismissToast(){
   if(el)el.style.display='none';
 }
 function markJobToastHandled(finishedAt){if(finishedAt)_lastNotifiedFinishedAt=String(finishedAt)}
-async function refreshStatus(){try{let s=await api('/status');online.textContent='Service Online';const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';model.textContent='Model: '+(s.model||'Not configured')+rm;let ve=document.getElementById('appVersion');if(ve){ve.textContent='v'+(s.version||'')}else{let h=document.querySelector('.top h1, h1');if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}}task.textContent=(s.running?'Running: '+s.mode:'Idle')+(s.last_result?' · Last: '+s.last_result:'')+(s.last_error?' · Error: '+s.last_error:'');if(!_jobSeenInit){_jobSeenInit=true;_jobWasRunning=!!s.running;_lastNotifiedFinishedAt=String(s.finished_at||'')}else{if(_jobWasRunning&&!s.running){const fin=String(s.finished_at||'');if(!fin||fin!==_lastNotifiedFinishedAt){_lastNotifiedFinishedAt=fin;showToast(s.last_error?('Job failed: '+s.last_error):(s.last_result||'Background job finished'),s.last_error?'err':'ok')}}_jobWasRunning=!!s.running}}catch(e){online.textContent='Offline'}}
+async function refreshStatus(){try{let s=await api('/status');online.textContent='Service Online';const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';model.textContent='Model: '+(s.model||'Not configured')+rm;let ve=document.getElementById('appVersion');if(ve){ve.textContent='v'+(s.version||'')}else{let h=document.querySelector('.top h1, h1');if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}}const ae=s.accept_enrichment||null;task.textContent=(s.running?'Running: '+s.mode:'Idle')+(ae&&ae.active&&ae.message?' · '+ae.message:'')+(s.last_result?' · Last: '+s.last_result:'')+(s.last_error?' · Error: '+s.last_error:'');if(!_jobSeenInit){_jobSeenInit=true;_jobWasRunning=!!s.running;_lastNotifiedFinishedAt=String(s.finished_at||'')}else{if(_jobWasRunning&&!s.running){const fin=String(s.finished_at||'');if(!fin||fin!==_lastNotifiedFinishedAt){_lastNotifiedFinishedAt=fin;showToast(s.last_error?('Job failed: '+s.last_error):(s.last_result||'Background job finished'),s.last_error?'err':'ok')}}_jobWasRunning=!!s.running}if(!_acceptBgSeenInit){_acceptBgSeenInit=true;_acceptBgWasActive=!!(ae&&ae.active);_lastAcceptNotifiedAt=String((ae&&ae.finished_at)||'')}else{const nowActive=!!(ae&&ae.active);if(_acceptBgWasActive&&!nowActive){const aFin=String((ae&&ae.finished_at)||'');if(!aFin||aFin!==_lastAcceptNotifiedAt){_lastAcceptNotifiedAt=aFin;showToast((ae&&ae.message)||'Accepted papers enriched','ok');if(typeof refreshCounts==='function')refreshCounts();if(typeof refreshTrees==='function')refreshTrees();if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();if(typeof loadCandidates==='function')loadCandidates()}}_acceptBgWasActive=nowActive}}catch(e){online.textContent='Offline'}}
 async function refreshSettings(){}
 async function saveSettings(){}
 async function refreshUsage(){const el=document.getElementById('usage');if(!el)return;try{let u=await api('/usage'),M=n=>(Number(n||0)/1e6).toFixed(3);el.textContent=`Today: ${u.today.calls} calls | in ${M(u.today.input_tokens)} M | out ${M(u.today.output_tokens)} M | total ${M(u.today.total_tokens)} M\nThis month: ${u.month.calls} calls | in ${M(u.month.input_tokens)} M | out ${M(u.month.output_tokens)} M | total ${M(u.month.total_tokens)} M\nLocal records: ${u.indexed_papers}`}catch(e){el.textContent=e.message}}

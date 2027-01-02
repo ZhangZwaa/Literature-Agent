@@ -270,12 +270,19 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     stage1 = stage1_list[:pool_limit]
     pool_by_key = {str(row.get('key') or ''): (s1, row) for s1, row in stage1}
 
-    # Include strong semantic hits even when lexical overlap is zero (e.g. cross-lingual queries).
+    # Include semantic hits across the whole scope even when lexical overlap is zero (e.g. Chinese -> English).
     vec_ranked = []
     if has_vectors:
         item_lookup = {str(r.get('key') or ''): r for r in items}
-        for ik, vs in sorted(vec_map.items(), key=lambda x: x[1], reverse=True):
-            if ik not in item_lookup or vs < 0.25:
+        in_scope_vecs = sorted(
+            ((ik, vs) for ik, vs in vec_map.items() if ik in item_lookup),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        best_vs = in_scope_vecs[0][1] if in_scope_vecs else 0.0
+        min_vs = 0.20 if stage1_list else max(0.18, best_vs * 0.65)
+        for ik, vs in in_scope_vecs:
+            if vs < min_vs:
                 continue
             vec_ranked.append((ik, vs))
             if ik not in pool_by_key and len(vec_ranked) <= pool_limit:
@@ -325,9 +332,13 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
         combined.sort(key=lambda x: (x[0], x[2], x[3]), reverse=True)
         out = []
         top_rrf = combined[0][0] if combined else 1.0
+        pure_semantic = not bool(lex_rank)
         for rrf, coverage, vsim, raw_score, row, abstract, max_rrf in combined:
             rel_rrf = 100.0 * rrf / max(top_rrf, max_rrf * 0.5, 1e-9)
-            relevance = min(100, round(rel_rrf * 0.65 + coverage * 15.0 + vsim * 25.0, 1))
+            if pure_semantic:
+                relevance = min(100, round(max(rel_rrf * 0.55 + vsim * 45.0, vsim * 100.0), 1))
+            else:
+                relevance = min(100, round(rel_rrf * 0.65 + coverage * 15.0 + vsim * 25.0, 1))
             if relevance < float(threshold):
                 continue
             ev = _evidence_level(row)

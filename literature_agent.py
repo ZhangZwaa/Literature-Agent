@@ -398,8 +398,8 @@ ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targe
 EXISTING SUBFOLDERS (depth >= 2, excluding 00_Inbox — the ONLY valid choices for Existing Folder):
 {existing_paths_text}
 Output EXACTLY two lines:
-Existing Folder: <Choose 0-1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above. If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
-New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose ONE reusable, topic-level subcategory under the best Allowed Top-Level Root (depth >= 2, e.g. 03_Review -> LLM_Agents), not a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest ONE cleaner reusable topic-level subfolder if genuinely helpful; otherwise write NONE.>
+Existing Folder: <List ALL well-fitting path(s) (typically 1-4, separated by " ; ") STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above, ordered highest fit first, each with a fit percentage in parentheses like "02_Methods -> Data_Curation (92%) ; 01_Research -> Biomarkers (74%)". Include only genuine fits (>= 50%). If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
+New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose 1-2 reusable, topic-level subcategories (separated by " ; ") under the best Allowed Top-Level Root (depth >= 2), each with a fit percentage like "03_Review -> LLM_Agents (90%)". Do not propose a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest 1-2 cleaner reusable topic-level subfolders with fit percentages; otherwise write NONE.>
 
 [Problem]
 In one compact paragraph, explain the concrete scientific/technical problem, why it matters, and what limitation in prior work motivates this paper. Usually 2-4 sentences.
@@ -473,8 +473,8 @@ ALLOWED TOP-LEVEL ROOTS (parent roots only — NEVER valid as final filing targe
 EXISTING SUBFOLDERS (depth >= 2, excluding 00_Inbox — the ONLY valid choices for Existing Folder):
 {existing_paths_text}
 Output EXACTLY two lines:
-Existing Folder: <Choose 0-1 (at most 2, separated by " ; ") best-fitting path(s) STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above. If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
-New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose ONE reusable, topic-level subcategory under the best Allowed Top-Level Root (depth >= 2, e.g. 03_Review -> LLM_Agents), not a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest ONE cleaner reusable topic-level subfolder if genuinely helpful; otherwise write NONE.>
+Existing Folder: <List ALL well-fitting path(s) (typically 1-4, separated by " ; ") STRICTLY from EXISTING SUBFOLDERS (depth >= 2) above, ordered highest fit first, each with a fit percentage in parentheses like "02_Methods -> Data_Curation (92%) ; 01_Research -> Biomarkers (74%)". Include only genuine fits (>= 50%). If no existing subfolder is a genuine topic fit, or if the target top-level root has no subfolders yet, write NONE. NEVER output a bare top-level root.>
+New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose 1-2 reusable, topic-level subcategories (separated by " ; ") under the best Allowed Top-Level Root (depth >= 2), each with a fit percentage like "03_Review -> LLM_Agents (90%)". Do not propose a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest 1-2 cleaner reusable topic-level subfolders with fit percentages; otherwise write NONE.>
 
 [Problem]
 What problem or question the abstract says the paper addresses. 1 compact paragraph.

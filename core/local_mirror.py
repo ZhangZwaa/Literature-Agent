@@ -94,6 +94,8 @@ def _format_card_markdown(item, raw_text):
         lines.append(f"- **arXiv**: {item['arxiv_id']}")
     if item.get("pmid"):
         lines.append(f"- **PMID**: {item['pmid']}")
+    if item.get("pmcid"):
+        lines.append(f"- **PMCID**: {item['pmcid']}")
     card = item.get("card") or {}
     evidence = card.get("evidence_level") or "full_text"
     lines.append(f"- **Evidence Level**: {evidence}")
@@ -367,6 +369,7 @@ class LocalMirror:
                     "journal": item.get("journal", ""),
                     "doi": item.get("doi", ""),
                     "pmid": item.get("pmid", ""),
+                    "pmcid": item.get("pmcid", ""),
                     "arxiv_id": item.get("arxiv_id", ""),
                     "url": item.get("url", ""),
                     "abstract": item.get("abstract", ""),

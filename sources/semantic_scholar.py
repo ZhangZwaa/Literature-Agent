@@ -1,6 +1,6 @@
 import json, os, urllib.parse, urllib.request, urllib.error, re, time
 
-UA = 'Literature-Agent/2.3.3 (personal scholarly search)'
+UA = 'Literature-Agent/2.4.0 (personal scholarly search)'
 _COOLDOWN_UNTIL = 0.0
 
 
@@ -28,7 +28,7 @@ def search(query, max_results=25, policy=None, since=None, category='mixed', sor
         hdrs['x-api-key'] = s2_val
     req = urllib.request.Request('https://api.semanticscholar.org/graph/v1/paper/search?' + params, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
@@ -38,6 +38,8 @@ def search(query, max_results=25, policy=None, since=None, category='mixed', sor
             except Exception:
                 seconds = 600
             _COOLDOWN_UNTIL = time.time() + seconds
+            if not s2_val:
+                return []
         raise
     out = []
     for x in data.get('data') or []:

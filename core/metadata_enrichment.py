@@ -7,7 +7,7 @@ import urllib.request
 
 UA = 'Literature-Agent/1.0.2 metadata enrichment (personal research tool)'
 
-def _get_json(url, timeout=20):
+def _get_json(url, timeout=9):
     req=urllib.request.Request(url,headers={'User-Agent':UA,'Accept':'application/json'})
     with urllib.request.urlopen(req,timeout=timeout) as r:
         return json.loads(r.read().decode('utf-8','replace'))
