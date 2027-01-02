@@ -271,8 +271,7 @@ def fetch_citations(meta, sort='citations', limit=30, http_get=None):
 
 
 def find_missing_milestones(items_meta, library_dois=None, library_titles=None, min_overlap=2, limit=12, http_get=None):
-    """Deterministic 0-LLM co-citation scan returning foundational papers missing from the library."""
-    from collections import Counter
+    """Deterministic co-citation scan returning deduplicated foundational papers missing from the library."""
     import re
 
     def _nt(t):
@@ -287,8 +286,8 @@ def find_missing_milestones(items_meta, library_dois=None, library_titles=None, 
         if m.get('title'):
             known_titles.add(_nt(m['title']))
 
-    counts = Counter()
-    for m in items_meta or []:
+    wid_seeds = {}
+    for seed_idx, m in enumerate(items_meta or []):
         w = fetch_work_by_identifiers(
             doi=m.get('doi', ''),
             pmid=m.get('pmid', ''),
@@ -298,25 +297,36 @@ def find_missing_milestones(items_meta, library_dois=None, library_titles=None, 
         )
         if not w:
             continue
-        seen_in_work = set()
         for ref_url in w.get('referenced_works') or []:
             rid = str(ref_url or '').rstrip('/').rsplit('/', 1)[-1]
-            if rid.startswith('W') and rid not in seen_in_work:
-                seen_in_work.add(rid)
-                counts[rid] += 1
+            if rid.startswith('W'):
+                wid_seeds.setdefault(rid, set()).add(seed_idx)
 
     min_ov = max(1, int(min_overlap or 2))
-    top_ids = [wid for wid, cnt in counts.most_common(60) if cnt >= min_ov]
+    # Fetch candidates meeting min_overlap plus top singletons when deduplication may push overlap >= min_overlap.
+    ranked_wids = sorted(wid_seeds.items(), key=lambda kv: len(kv[1]), reverse=True)
+    top_ids = [wid for wid, seeds in ranked_wids if len(seeds) >= min_ov][:60]
     if not top_ids:
         return []
+    # Include extra referenced works if needed so duplicate editions cited by distinct seeds can merge cleanly.
+    fetch_ids = list(top_ids)
+    for wid, seeds in ranked_wids:
+        if wid in fetch_ids or len(fetch_ids) >= 45:
+            continue
+        fetch_ids.append(wid)
 
     try:
-        d = getter('/works', {'filter': 'openalex:' + '|'.join(top_ids[:45]), 'per-page': min(50, len(top_ids))})
+        d = getter('/works', {'filter': 'openalex:' + '|'.join(fetch_ids[:45]), 'per-page': min(50, len(fetch_ids))})
         works = d.get('results') or []
     except Exception:
         return []
 
-    out = []
+    def _canon_rank(row):
+        yr_str = str(row.get('year') or '')
+        yr_num = int(yr_str[:4]) if yr_str[:4].isdigit() else 9999
+        return (int(row.get('cited_by_count') or 0), -yr_num, 1 if row.get('doi') else 0)
+
+    merged = {}
     for w in works:
         row = _format_work(w)
         wid = row['external_id']
@@ -324,7 +334,22 @@ def find_missing_milestones(items_meta, library_dois=None, library_titles=None, 
         nt = _nt(row.get('title'))
         if (doi and doi in known_dois) or (nt and nt in known_titles):
             continue
-        row['overlap_count'] = int(counts.get(wid, 0))
+        group_key = nt or wid
+        seeds = set(wid_seeds.get(wid) or ())
+        if group_key not in merged:
+            merged[group_key] = {'row': row, 'seeds': seeds}
+        else:
+            merged[group_key]['seeds'].update(seeds)
+            if _canon_rank(row) > _canon_rank(merged[group_key]['row']):
+                merged[group_key]['row'] = row
+
+    out = []
+    for entry in merged.values():
+        ov = len(entry['seeds'])
+        if ov < min_ov:
+            continue
+        row = entry['row']
+        row['overlap_count'] = ov
         out.append(row)
     out.sort(key=lambda r: (r['overlap_count'], r['cited_by_count']), reverse=True)
     return out[: max(1, int(limit or 12))]

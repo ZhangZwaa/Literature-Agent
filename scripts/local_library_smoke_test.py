@@ -1337,6 +1337,213 @@ def run():
                 ui_txt = (ROOT / ui_rel).read_text(encoding="utf-8")
                 assert not re.search(r"\b0\s+LLM\b|\bLLM\s+calls?\b", ui_txt, re.I), f"Found quota label in {ui_rel}"
 
+            # 31. TaskQueueManager: enqueue, snapshot, reorder, cancel, and running-job protection.
+            import threading
+            import time
+            from core.task_queue import TaskQueueManager
+
+            tq = TaskQueueManager(name="smoke-queue", recent_limit=10)
+            gate_a = threading.Event()
+            started_a = threading.Event()
+            exec_order = []
+
+            def _job_a(prog):
+                started_a.set()
+                prog("working", "Analyzing A")
+                gate_a.wait(timeout=3.0)
+                exec_order.append("A")
+                return "A done"
+
+            def _make_simple(tag):
+                def _fn(prog):
+                    prog("working", f"Running {tag}")
+                    exec_order.append(tag)
+                    return f"{tag} done"
+                return _fn
+
+            res_a = tq.enqueue("manual_process", "Job A", _job_a, item_key="K_A", dedupe_key=("m", "K_A", False))
+            assert started_a.wait(timeout=2.0), "Job A did not start"
+            assert not res_a["queued"] and res_a["position"] == 1
+            res_dup = tq.enqueue("manual_process", "Job A dup", _job_a, item_key="K_A", dedupe_key=("m", "K_A", False))
+            assert res_dup["already_queued"] and res_dup["job"]["id"] == res_a["job"]["id"]
+            res_b = tq.enqueue("manual_process", "Job B", _make_simple("B"), item_key="K_B")
+            res_c = tq.enqueue("manual_process", "Job C", _make_simple("C"), item_key="K_C")
+            res_d = tq.enqueue("manual_process", "Job D", _make_simple("D"), item_key="K_D")
+            assert res_b["queued"] and res_b["position"] == 2 and res_d["position"] == 4
+
+            snap = tq.snapshot()
+            assert snap["running"]["id"] == res_a["job"]["id"]
+            assert snap["queued_count"] == 3 and snap["active_count"] == 4
+
+            # Running job must be protected from reorder and cancel.
+            ok_rr, _ = tq.reorder(job_id=res_a["job"]["id"], direction="down")
+            ok_ro, _ = tq.reorder(ordered_ids=[res_c["job"]["id"], res_a["job"]["id"]])
+            ok_cr, _ = tq.cancel(res_a["job"]["id"])
+            assert not ok_rr and not ok_ro and not ok_cr
+
+            # Reorder queued jobs: [B, C, D] -> top(D): [D, B, C] -> down(D): [B, D, C] -> up(C): [B, C, D] -> ordered([D, C, B]).
+            assert tq.reorder(job_id=res_d["job"]["id"], direction="top")[0]
+            assert [j["id"] for j in tq.snapshot()["queued"]] == [res_d["job"]["id"], res_b["job"]["id"], res_c["job"]["id"]]
+            assert tq.reorder(job_id=res_d["job"]["id"], direction="down")[0]
+            assert [j["id"] for j in tq.snapshot()["queued"]] == [res_b["job"]["id"], res_d["job"]["id"], res_c["job"]["id"]]
+            assert tq.reorder(job_id=res_c["job"]["id"], direction="up")[0]
+            assert [j["id"] for j in tq.snapshot()["queued"]] == [res_b["job"]["id"], res_c["job"]["id"], res_d["job"]["id"]]
+            assert tq.reorder(ordered_ids=[res_d["job"]["id"], res_c["job"]["id"], res_b["job"]["id"]])[0]
+            # Cancel C -> remaining queue order [D, B].
+            assert tq.cancel(res_c["job"]["id"])[0]
+            assert any(r["id"] == res_c["job"]["id"] and r["status"] == "cancelled" for r in tq.snapshot()["recent"])
+
+            gate_a.set()
+            assert tq.wait_idle(timeout=4.0)
+            assert exec_order == ["A", "D", "B"], f"Unexpected execution order: {exec_order}"
+            assert tq.summary()["active_count"] == 0 and tq.summary()["last_job_id"] == res_b["job"]["id"]
+
+            # 32. arXiv abs->pdf rewrite, 10.48550/arXiv.*, exact-title fallback with author match, title guard, and temp PDF cleanup.
+            from core.pdf_resolver import (
+                cleanup_temp_pdf,
+                extract_arxiv_id,
+                oa_candidates,
+                pdf_first_page_matches_title,
+                search_arxiv_by_title,
+            )
+
+            assert extract_arxiv_id("10.48550/arXiv.1512.03385") == "1512.03385"
+            assert extract_arxiv_id("https://arxiv.org/abs/1706.03762v5") == "1706.03762v5"
+            assert extract_arxiv_id("https://arxiv.org/pdf/cs/0601001.pdf") == "cs/0601001"
+
+            def _mock_oa_arxiv_json(url, timeout=9, headers=None):
+                if "api.openalex.org" in url:
+                    return {
+                        "best_oa_location": {"landing_page_url": "https://arxiv.org/abs/1512.03385", "pdf_url": None, "version": "submittedVersion"},
+                        "locations": [],
+                    }
+                return {}
+
+            arx_cands = oa_candidates({"title": "Deep Residual Learning for Image Recognition", "doi": "10.1109/CVPR.2016.90"}, http_json=_mock_oa_arxiv_json)
+            assert any(c["url"] == "https://arxiv.org/pdf/1512.03385.pdf" and c.get("arxiv_id") == "1512.03385" for c in arx_cands)
+            assert any(c["url"] == "https://export.arxiv.org/pdf/1512.03385.pdf" for c in arx_cands)
+
+            sample_atom = (
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<feed xmlns="http://www.w3.org/2005/Atom">'
+                b'<entry><id>http://arxiv.org/abs/1512.03385v1</id>'
+                b'<title>Deep Residual Learning for Image Recognition</title>'
+                b'<author><name>Kaiming He</name></author></entry>'
+                b'</feed>'
+            )
+            assert search_arxiv_by_title("Deep Residual Learning for Image Recognition", authors=["Kaiming He"], http_bytes=lambda *_a, **_kw: sample_atom) == "1512.03385v1"
+            assert search_arxiv_by_title("Deep Residual Learning for Image Recognition", authors=["Wrong Author"], http_bytes=lambda *_a, **_kw: sample_atom) == ""
+            assert search_arxiv_by_title("Unrelated Fault Diagnosis Network", authors=["Kaiming He"], http_bytes=lambda *_a, **_kw: sample_atom) == ""
+
+            assert pdf_first_page_matches_title("Deep Residual Learning for Image Recognition", "Proceedings of CVPR. Deep Residual Learning for Image Recognition. Kaiming He et al. Microsoft Research.")
+            assert pdf_first_page_matches_title("Deep Residual Learning for Image Recognition", "scanned blank page")  # < 40 chars passes
+            assert not pdf_first_page_matches_title("Deep Residual Learning for Image Recognition", "Bearing Fault Diagnosis via Wavelet Packet Decomposition and Dance Classification in Industrial Turbines.")
+
+            tmp_pdf = tmp_path / "TempTitle.pdf"
+            canon_pdf = tmp_path / "K1_TempTitle.pdf"
+            tmp_pdf.write_bytes(b"%PDF-1.4" + b"0" * 1024)
+            canon_pdf.write_bytes(b"%PDF-1.4" + b"0" * 1024)
+            assert not cleanup_temp_pdf(canon_pdf, canon_pdf) and canon_pdf.is_file()
+            assert cleanup_temp_pdf(tmp_pdf, canon_pdf) and not tmp_pdf.exists() and canon_pdf.is_file()
+
+            # 33. Find Papers absolute cosine floor drops unrelated items instead of padding to 12.
+            floor_items = {}
+            floor_vecs = {}
+            for i in range(14):
+                k = f"FL_{i}"
+                floor_items[k] = {"key": k, "title": f"Topic Paper {i}", "abstract": "Unrelated body text about astronomy and telescopes."}
+                floor_vecs[k] = 0.76 if i == 0 else (0.65 if i == 1 else (0.31 + i * 0.008))
+            floor_cache = {"tree": [], "items": floor_items}
+            fl_rows, _ = k_retrieve(floor_cache, "\u6570\u636e\u76d1\u62a4", limit=12, vector_scores=floor_vecs)
+            assert [r["key"] for r in fl_rows] == ["FL_0", "FL_1"], f"Expected only 2 relevant items, got {[r['key'] for r in fl_rows]}"
+            low_vecs = {f"FL_{i}": 0.35 for i in range(14)}
+            fl_empty, _ = k_retrieve(floor_cache, "\u6570\u636e\u76d1\u62a4", limit=12, vector_scores=low_vecs)
+            assert fl_empty == [], f"Expected empty list below cosine floor, got {fl_empty}"
+
+            # 34. find_missing_milestones() normalized-title deduplication keeping highest-cited canonical record.
+            def _mock_dedup_oa(path, params=None):
+                if path.startswith("/works/https://doi.org/"):
+                    tail = path.split("doi.org/")[-1]
+                    if "s1" in tail:
+                        return {"id": "https://openalex.org/WS1", "referenced_works": ["https://openalex.org/WALEX1"]}
+                    if "s2" in tail:
+                        return {"id": "https://openalex.org/WS2", "referenced_works": ["https://openalex.org/WALEX1", "https://openalex.org/WALEX2"]}
+                    return {"id": "https://openalex.org/WS3", "referenced_works": ["https://openalex.org/WALEX2"]}
+                filt = (params or {}).get("filter", "")
+                if "openalex:" in filt:
+                    return {
+                        "results": [
+                            {"id": "https://openalex.org/WALEX1", "display_name": "ImageNet Classification with Deep Convolutional Neural Networks", "publication_year": 2012, "cited_by_count": 120000, "doi": "https://doi.org/10.1/alex2012"},
+                            {"id": "https://openalex.org/WALEX2", "display_name": "ImageNet classification with deep convolutional neural networks.", "publication_year": 2017, "cited_by_count": 45000, "doi": "https://doi.org/10.1/alex2017"},
+                        ]
+                    }
+                return {"results": []}
+
+            dedup_miles = oa_mod.find_missing_milestones(
+                [{"doi": "10.1/s1", "title": "S1"}, {"doi": "10.1/s2", "title": "S2"}, {"doi": "10.1/s3", "title": "S3"}],
+                min_overlap=2,
+                http_get=_mock_dedup_oa,
+            )
+            assert len(dedup_miles) == 1, f"Expected 1 deduplicated milestone, got {dedup_miles}"
+            assert dedup_miles[0]["cited_by_count"] == 120000 and dedup_miles[0]["overlap_count"] == 3
+
+            # 35. Roadmap v2.4.1: 5 scientific roles, short tracks, horizontal year-ruler SVG, Guided Reading Path + fallback.
+            from core.roadmap_service import ensure_roadmap_compat
+            rm_v241 = parse_and_validate_roadmap(
+                json.dumps({
+                    "title": "CV Milestones v2.4.1",
+                    "summary": "From ResNet to ViT.",
+                    "tracks": [{"id": "t1", "name": "Deep Backbone Architectures And Scaling"}],
+                    "nodes": [
+                        {"paper_index": 1, "key": "RM_1", "track_id": "t1", "role": "foundational", "short_label": "ResNet", "methodological_leap": "Skip connections"},
+                        {"paper_index": 2, "key": "RM_2", "track_id": "t1", "role": "method", "short_label": "Transformer", "methodological_leap": "Self-attention"},
+                        {"paper_index": 3, "key": "RM_3", "track_id": "t1", "role": "application", "short_label": "ViT Apps", "methodological_leap": "Patch tokens"},
+                    ],
+                    "links": [{"from_key": "RM_1", "to_key": "RM_2", "relation": "extends", "leap": "Attention"}],
+                    "research_gaps": [],
+                }),
+                rm_papers,
+            )
+            assert len(rm_v241["tracks"][0]["name"]) <= 20
+            assert rm_v241["reading_path"] and sum(len(t["items"]) for t in rm_v241["reading_path"]) == 3
+            legacy_compat = ensure_roadmap_compat({"title": "Legacy", "tracks": [{"id": "t", "name": "Main"}], "nodes": [{"paper_index": 1, "key": "RM_1", "title": "Survey on Agents", "year": "2023"}], "links": []})
+            assert legacy_compat["nodes"][0]["role"] == "survey" and legacy_compat["reading_path"]
+            svg_v241 = roadmap_to_svg(rm_v241, rm_papers)
+            ET.fromstring(svg_v241)
+            for lbl in ("Foundational", "Method", "Benchmark", "Application", "Survey", "YEAR"):
+                assert lbl in svg_v241, f"Missing {lbl} in roadmap SVG"
+            assert "Metadata only" not in svg_v241 and "rmLane" in svg_v241 and 'data-from-key="RM_1"' in svg_v241 and 'data-to-key="RM_2"' in svg_v241
+            md_v241 = roadmap_to_markdown(rm_v241, rm_papers, dedup_miles)
+            assert "## Guided Reading Path" in md_v241
+
+            # 36. Research Card prompt bold/$...$/USD guidance + offline KaTeX assets + Node KaTeX rendering checks.
+            la_src = (ROOT / "literature_agent.py").read_text(encoding="utf-8")
+            assert "selectively bold (**...**) 2-4 key phrases" in la_src
+            assert "standard $...$ LaTeX delimiters" in la_src
+            assert "write currency as USD instead of $" in la_src
+
+            katex_dir = ROOT / "web" / "static" / "vendor" / "katex"
+            katex_css = (katex_dir / "katex.min.css").read_text(encoding="utf-8")
+            katex_urls = re.findall(r"url\(([^)]+)\)", katex_css)
+            assert katex_urls and all((katex_dir / u.strip("\"'")).is_file() for u in katex_urls), "Missing KaTeX font file"
+            assert all(u.strip("\"'").endswith(".woff2") for u in katex_urls), "Unexpected non-woff2 font URL in katex.min.css"
+            assert not re.search(r"https?://", katex_css), "External URL found in katex.min.css"
+
+            katex_js_path = str(katex_dir / "katex.min.js")
+            node_katex_script = (
+                "const fs=require('fs'),vm=require('vm');"
+                f"const katex=require({json.dumps(katex_js_path)});"
+                "const ctx={console,setTimeout,clearTimeout,globalThis:null,katex,document:{getElementById:()=>null,querySelector:()=>null},fetch:()=>Promise.resolve({})};"
+                "ctx.globalThis=ctx;"
+                "vm.createContext(ctx);"
+                f"vm.runInContext(fs.readFileSync({json.dumps(core_js_path)},'utf8'),ctx);"
+                "const b=ctx.formatCardBody('Set $w_0=10$, $\\\\sqrt{2/N}$, $P < 0.01$, $10^{-36}$, $a^* + b^*$, cost $100 to $200, *Ttr*, Cortex_5, https://example.com/a*b');"
+                "const ok=b.includes('katex')&&!b.includes('<em>+</em>')&&!b.includes('<em>b</em>')&&b.includes('$100 to $200')&&b.includes('<em>Ttr</em>')&&b.includes('Cortex_5')&&b.includes('href=\"https://example.com/a*b\"');"
+                "if(!ok){console.error(b);process.exit(1);}"
+            )
+            nk_res = subprocess.run(["node", "-e", node_katex_script], capture_output=True, text=True)
+            assert nk_res.returncode == 0, f"node KaTeX test failed: {nk_res.stderr}"
+
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None

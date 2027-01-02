@@ -36,12 +36,25 @@ function _roadmapRenderFolderPicker() {
   return `<div class="roadmapPickerRow"><span class="muted">Generate from folder:</span><select id="roadmapFolderPicker">${opts}</select><button type="button" class="smallbtn" onclick="generateRoadmapFromPicker()">Generate Roadmap</button></div>`;
 }
 
+function _roadmapRoleLabel(role) {
+  const r = String(role || 'method').toLowerCase();
+  const labels = {
+    foundational: 'Foundational',
+    method: 'Method',
+    benchmark: 'Benchmark',
+    application: 'Application',
+    survey: 'Survey',
+  };
+  return labels[r] || 'Method';
+}
+
 async function refreshRoadmapHistoryCount() {
   try {
     const x = await api('/library/roadmaps');
     roadmapHistoryCache = x.roadmaps || [];
     const el = document.getElementById('roadmapHistoryCount');
     if (el) el.textContent = '(' + roadmapHistoryCache.length + ')';
+    if (typeof updateAnalysesCount === 'function') updateAnalysesCount();
   } catch (e) {}
 }
 
@@ -65,6 +78,10 @@ function _renderRoadmapHistoryPanel() {
 }
 
 async function openRoadmapHistoryFromLibrary() {
+  if (typeof openAnalysesModal === 'function') {
+    await openAnalysesModal('roadmaps');
+    return;
+  }
   const panel = document.getElementById('roadmapPanel');
   if (!panel) return;
   panel.style.display = 'block';
@@ -76,6 +93,8 @@ async function openRoadmapHistoryFromLibrary() {
   if (verSel) verSel.style.display = 'none';
   document.getElementById('roadmapGraphWrap').innerHTML = '';
   document.getElementById('roadmapTimelineWrap').innerHTML = '';
+  const rp = document.getElementById('roadmapReadingPathWrap');
+  if (rp) rp.innerHTML = '';
   document.getElementById('roadmapGapsWrap').innerHTML = '';
   document.getElementById('roadmapMilestonesWrap').innerHTML = '';
   document.getElementById('roadmapSourcesWrap').innerHTML = '';
@@ -153,12 +172,15 @@ function _renderRoadmapPayload(data) {
     }
   }
 
-  // Graph view (SVG comes XML-escaped from server; no inline scripts).
+  // Graph view (SVG comes XML-escaped from server; sticky left rail keeps track names visible while scrolling).
   const gw = document.getElementById('roadmapGraphWrap');
   if (gw) {
     const summaryText = res.summary || res.overview || '';
     const overviewHtml = summaryText ? `<div class="roadmapOverview">${renderRoadmapText(summaryText)}</div>` : '';
-    gw.innerHTML = overviewHtml + `<div class="roadmapSvgBox">${data.svg || '<div class="muted">No SVG diagram available.</div>'}</div><div class="muted" style="margin-top:6px">Click any paper node in the diagram to open it in Paper View.</div>`;
+    gw.innerHTML = overviewHtml
+      + `<div class="roadmapSvgViewport"><div id="roadmapStickyRail" class="roadmapStickyRail"></div><div class="roadmapSvgBox">${data.svg || '<div class="muted" style="padding:12px">No SVG diagram available.</div>'}</div></div>`
+      + `<div class="muted" style="margin-top:6px">Hover any node to highlight its upstream/downstream chain. Click a node to open it in Paper View. Scroll horizontally for wide timelines.</div>`;
+    _buildRoadmapStickyRail();
   }
 
   // Timeline view (chronological cards).
@@ -170,6 +192,8 @@ function _renderRoadmapPayload(data) {
           const src = byIdx.get(Number(n.paper_index)) || {};
           const pk = n.key || n.paper_key || src.key || '';
           const trackLabel = byTrack.get(String(n.track_id || '')) || '';
+          const role = String(n.role || 'method').toLowerCase();
+          const roleLabel = _roadmapRoleLabel(role);
           const titleHtml = pk
             ? `<a onclick="selectItem('${_roadmapEscAttr(pk)}');document.getElementById('workspace').scrollIntoView({behavior:'smooth'})">${esc(n.short_label || src.title || 'Paper')}</a>`
             : esc(n.short_label || src.title || 'Paper');
@@ -177,7 +201,7 @@ function _renderRoadmapPayload(data) {
             <div class="roadmapTimelineHead">
               <span class="roadmapYearBadge">${esc(n.year || src.year || '?')}</span>
               ${trackLabel ? `<span class="roadmapBadge">${esc(trackLabel)}</span>` : ''}
-              <span class="roadmapBadge subtle">${esc(_roadmapEvidenceLabel(n.evidence_level || src.evidence_level))}</span>
+              <span class="roadmapRoleTag role-${esc(role)}">${esc(roleLabel)}</span>
               <b>${titleHtml}</b>
             </div>
             <div class="roadmapTimelineGrid">
@@ -191,6 +215,9 @@ function _renderRoadmapPayload(data) {
       : '<div class="muted">No evolution nodes available.</div>';
   }
   setRoadmapView(currentRoadmapView);
+
+  // Guided Reading Path.
+  _renderRoadmapReadingPath(res.reading_path || [], byIdx);
 
   // Clustered Research Gaps.
   const gapsWrap = document.getElementById('roadmapGapsWrap');
@@ -217,13 +244,58 @@ function _renderRoadmapPayload(data) {
   // Missing Milestones.
   _renderRoadmapMilestones(milestones);
 
-  // Sources footer.
+  // Sources footer (evidence-level metadata lives cleanly here instead of inside the SVG).
   const srcWrap = document.getElementById('roadmapSourcesWrap');
   if (srcWrap) {
     srcWrap.innerHTML = '<b>Source Papers</b>' + sources.map(s =>
       `<div class="knowledgeSource">[${s.index}] <a onclick="selectItem('${_roadmapEscAttr(s.key)}');document.getElementById('workspace').scrollIntoView({behavior:'smooth'})">${esc(s.title)}</a> <span class="muted">${esc(s.year || '')} · ${_roadmapEvidenceLabel(s.evidence_level)}${s.has_pdf ? ' · PDF available' : ''}</span></div>`
     ).join('');
   }
+}
+
+function _buildRoadmapStickyRail() {
+  const rail = document.getElementById('roadmapStickyRail');
+  const svg = document.querySelector('#roadmapGraphWrap .roadmapSvgBox svg');
+  if (!rail || !svg) return;
+  const lanes = [...svg.querySelectorAll('.rmLane')];
+  if (!lanes.length) {
+    rail.innerHTML = '';
+    return;
+  }
+  const items = lanes.map((g, idx) => {
+    const name = g.getAttribute('data-track-name') || '';
+    const y = Number(g.getAttribute('data-track-y') || 0);
+    const h = Number(g.getAttribute('data-track-h') || 100);
+    const bg = (idx % 2 === 0) ? '#f1f5f9' : '#f8fafc';
+    return `<div class="roadmapStickyTrack" style="top:${y}px;height:${h}px;background:${bg}">${esc(name)}</div>`;
+  }).join('');
+  rail.innerHTML = `<div class="roadmapStickyRailInner">${items}</div>`;
+}
+
+function _renderRoadmapReadingPath(tiers, byIdx) {
+  const wrap = document.getElementById('roadmapReadingPathWrap');
+  if (!wrap) return;
+  const list = Array.isArray(tiers) ? tiers.filter(t => t && (t.items || []).length) : [];
+  if (!list.length) {
+    wrap.innerHTML = '';
+    return;
+  }
+  wrap.innerHTML = `<h3>Guided Reading Path</h3>` + list.map(tier => {
+    const rows = (tier.items || []).map(item => {
+      const src = byIdx.get(Number(item.paper_index)) || {};
+      const pk = item.key || src.key || '';
+      const role = String(item.role || 'method').toLowerCase();
+      const label = item.title || item.short_label || src.title || 'Paper';
+      const titleHtml = pk
+        ? `<a onclick="selectItem('${_roadmapEscAttr(pk)}');document.getElementById('workspace').scrollIntoView({behavior:'smooth'})">[${esc(item.paper_index || '')}] ${esc(label)}</a>`
+        : `[${esc(item.paper_index || '')}] ${esc(label)}`;
+      return `<div class="roadmapReadingRow">
+        <div>${titleHtml} ${item.year ? `<span class="muted">(${esc(item.year)})</span>` : ''}<span class="roadmapRoleTag role-${esc(role)}">${esc(_roadmapRoleLabel(role))}</span></div>
+        ${item.focus ? `<div class="muted"><b>What to focus on:</b> ${renderRoadmapText(item.focus)}</div>` : ''}
+      </div>`;
+    }).join('');
+    return `<div class="roadmapReadingTier"><div class="roadmapReadingTierTitle">${esc(tier.label || 'Stage')}</div>${rows}</div>`;
+  }).join('');
 }
 
 function renderRoadmapText(text) {
@@ -269,6 +341,8 @@ async function _runRoadmapCreate(payload) {
   document.getElementById('roadmapMeta').textContent = 'Synthesizing technical evolution and recurring research gaps…';
   document.getElementById('roadmapGraphWrap').innerHTML = '<div class="muted" style="padding:14px">Working…</div>';
   document.getElementById('roadmapTimelineWrap').innerHTML = '';
+  const rpEl = document.getElementById('roadmapReadingPathWrap');
+  if (rpEl) rpEl.innerHTML = '';
   document.getElementById('roadmapGapsWrap').innerHTML = '';
   document.getElementById('roadmapMilestonesWrap').innerHTML = '';
   document.getElementById('roadmapSourcesWrap').innerHTML = '';
@@ -328,6 +402,7 @@ async function openSavedRoadmap(rid) {
   document.getElementById('roadmapTitle').textContent = 'Loading roadmap…';
   document.getElementById('roadmapMeta').textContent = '';
   document.getElementById('roadmapGraphWrap').innerHTML = '<div class="muted" style="padding:10px">Loading…</div>';
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   try {
     const x = await api('/library/roadmap/' + encodeURIComponent(rid));
     if (req !== roadmapRequestSeq) return;
@@ -373,6 +448,8 @@ async function deleteSavedRoadmap(rid, ev) {
       currentRoadmapData = null;
       document.getElementById('roadmapGraphWrap').innerHTML = '';
       document.getElementById('roadmapTimelineWrap').innerHTML = '';
+      const rpEl = document.getElementById('roadmapReadingPathWrap');
+      if (rpEl) rpEl.innerHTML = '';
       document.getElementById('roadmapGapsWrap').innerHTML = '';
       document.getElementById('roadmapMilestonesWrap').innerHTML = '';
       document.getElementById('roadmapSourcesWrap').innerHTML = '';
@@ -381,6 +458,7 @@ async function deleteSavedRoadmap(rid, ev) {
     }
     await refreshRoadmapHistoryCount();
     _renderRoadmapHistoryPanel();
+    if (typeof _renderAnalysesModalBody === 'function') _renderAnalysesModalBody();
     showToast('Roadmap deleted', 'ok');
   } catch (e) {
     showToast('Delete failed: ' + e.message, 'err');
@@ -447,11 +525,141 @@ function exportRoadmapSvg() {
   showToast('Exported SVG roadmap', 'ok');
 }
 
+function exportRoadmapPng() {
+  if (!currentRoadmapData || !currentRoadmapData.svg) return;
+  // Rasterize directly from the complete self-contained SVG so sticky rails and off-screen columns are never clipped.
+  const rawSvg = currentRoadmapData.svg;
+  const wMatch = rawSvg.match(/\bwidth="(\d+(?:\.\d+)?)"/);
+  const hMatch = rawSvg.match(/\bheight="(\d+(?:\.\d+)?)"/);
+  const vbMatch = rawSvg.match(/\bviewBox="[^"]*?\s(\d+(?:\.\d+)?)\s(\d+(?:\.\d+)?)"/);
+  const svgW = Math.max(1, Number((wMatch && wMatch[1]) || (vbMatch && vbMatch[1]) || 1200));
+  const svgH = Math.max(1, Number((hMatch && hMatch[1]) || (vbMatch && vbMatch[2]) || 600));
+  const scale = Math.max(1, Math.min(3, 14000 / Math.max(svgW, svgH)));
+  const blob = new Blob([rawSvg], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(svgW * scale);
+      canvas.height = Math.round(svgH * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob(pngBlob => {
+        if (!pngBlob) {
+          showToast('PNG export failed', 'err');
+          return;
+        }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(pngBlob);
+        a.download = _roadmapSlug(currentRoadmapData.title) + '.png';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        showToast('Exported HD PNG roadmap', 'ok');
+      }, 'image/png');
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      showToast('PNG export failed: ' + err.message, 'err');
+    }
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    showToast('PNG export failed: could not render SVG', 'err');
+  };
+  img.src = url;
+}
+
 function exportRoadmapMarkdown() {
   if (!currentRoadmapData || !currentRoadmapData.markdown) return;
   _roadmapDownload(_roadmapSlug(currentRoadmapData.title) + '.md', currentRoadmapData.markdown, 'text/markdown;charset=utf-8');
   showToast('Exported Markdown roadmap', 'ok');
 }
+
+function _clearRoadmapHighlight() {
+  const wrap = document.getElementById('roadmapGraphWrap');
+  if (!wrap) return;
+  wrap.querySelectorAll('.rmNode, .rmEdge').forEach(el => {
+    el.classList.remove('rm-focus', 'rm-dim');
+    if (el.classList.contains('rmEdge')) {
+      el.setAttribute('marker-end', el.classList.contains('rmEdgeCross') ? 'url(#rm-arrow-cross)' : 'url(#rm-arrow)');
+    }
+  });
+}
+
+function _applyRoadmapHighlight(focusKey) {
+  const wrap = document.getElementById('roadmapGraphWrap');
+  if (!wrap || !focusKey) return;
+  const links = (currentRoadmapData && currentRoadmapData.result && currentRoadmapData.result.links) || [];
+  const up = new Map();
+  const down = new Map();
+  for (const ln of links) {
+    const fk = String(ln.from_key || '');
+    const tk = String(ln.to_key || '');
+    if (!fk || !tk) continue;
+    if (!down.has(fk)) down.set(fk, []);
+    down.get(fk).push(tk);
+    if (!up.has(tk)) up.set(tk, []);
+    up.get(tk).push(fk);
+  }
+  const activeNodes = new Set([focusKey]);
+  const bfs = (start, adj) => {
+    const q = [start];
+    while (q.length) {
+      const cur = q.shift();
+      for (const nxt of (adj.get(cur) || [])) {
+        if (!activeNodes.has(nxt)) {
+          activeNodes.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+  };
+  bfs(focusKey, up);
+  bfs(focusKey, down);
+
+  wrap.querySelectorAll('.rmNode').forEach(el => {
+    const pk = el.getAttribute('data-paper-key') || '';
+    if (activeNodes.has(pk)) {
+      el.classList.add('rm-focus');
+      el.classList.remove('rm-dim');
+    } else {
+      el.classList.add('rm-dim');
+      el.classList.remove('rm-focus');
+    }
+  });
+  wrap.querySelectorAll('.rmEdge').forEach(el => {
+    const fk = el.getAttribute('data-from-key') || '';
+    const tk = el.getAttribute('data-to-key') || '';
+    if (activeNodes.has(fk) && activeNodes.has(tk)) {
+      el.classList.add('rm-focus');
+      el.classList.remove('rm-dim');
+      el.setAttribute('marker-end', 'url(#rm-arrow-focus)');
+    } else {
+      el.classList.add('rm-dim');
+      el.classList.remove('rm-focus');
+      el.setAttribute('marker-end', el.classList.contains('rmEdgeCross') ? 'url(#rm-arrow-cross)' : 'url(#rm-arrow)');
+    }
+  });
+}
+
+document.addEventListener('mouseover', e => {
+  const node = e.target.closest('#roadmapGraphWrap .rmNode[data-paper-key]');
+  if (!node) return;
+  const rel = e.relatedTarget;
+  if (rel && node.contains(rel)) return;
+  _applyRoadmapHighlight(node.getAttribute('data-paper-key'));
+});
+
+document.addEventListener('mouseout', e => {
+  const node = e.target.closest('#roadmapGraphWrap .rmNode[data-paper-key]');
+  if (!node) return;
+  const rel = e.relatedTarget;
+  if (rel && node.contains(rel)) return;
+  _clearRoadmapHighlight();
+});
 
 document.addEventListener('click', e => {
   const node = e.target.closest('#roadmapGraphWrap [data-paper-key]');
