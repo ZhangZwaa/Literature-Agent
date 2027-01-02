@@ -106,6 +106,16 @@ def _init_schema(c):
         model TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS roadmaps(
+        roadmap_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT 'Research Roadmap',
+        paper_keys_json TEXT NOT NULL DEFAULT '[]',
+        versions_json TEXT NOT NULL DEFAULT '[]',
+        milestones_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+    );
 
     CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
     CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id);
@@ -113,6 +123,7 @@ def _init_schema(c):
     CREATE INDEX IF NOT EXISTS idx_ic_collection ON item_collections(collection_key);
     CREATE INDEX IF NOT EXISTS idx_tags_tag ON item_tags(tag);
     CREATE INDEX IF NOT EXISTS idx_att_item ON attachments(item_key);
+    CREATE INDEX IF NOT EXISTS idx_roadmaps_updated ON roadmaps(updated_at);
     ''')
     cols = {r['name'] for r in c.execute("PRAGMA table_info(items)").fetchall()}
     if 'pmcid' not in cols:

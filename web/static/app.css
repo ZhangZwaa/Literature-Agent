@@ -97,3 +97,37 @@ body.library-expanded-mode .compacttree{max-height:calc(100vh - 220px);min-heigh
 .citationMeta{font-size:12px;color:#69727b;margin-top:3px;line-height:1.4}
 .citationActions{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .inLibBadge{display:inline-block;padding:2px 8px;border-radius:999px;background:#e6f4ea;color:#137333;font-size:11px;font-weight:700;cursor:pointer}
+
+/* v2.4.0 Stage 4B math radicals, filing score badges, and Research Roadmap workspace */
+.math-sqrt{white-space:nowrap}
+.math-radicand{border-top:1px solid currentColor;padding:0 2px;display:inline-block;line-height:1.15}
+.math-root-idx{font-size:68%;vertical-align:super;margin-right:1px}
+.recScoreBadge{display:inline-block;margin:0 6px 0 4px;padding:1px 6px;border-radius:999px;background:#e8f0fe;color:#174ea6;font-size:11px;font-weight:700;vertical-align:middle}
+.roadmapPanel{margin-top:12px}
+.roadmapPickerRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0 10px;border-bottom:1px solid #eceff2;margin-bottom:8px}
+.roadmapPickerRow select{flex:1;min-width:220px;max-width:460px;padding:6px}
+.roadmapHistoryRow{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.roadmapOverview{background:#f8fafc;border:1px solid #e5e9f0;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13.5px;line-height:1.5}
+.roadmapGraphWrap{margin-top:10px}
+.roadmapSvgBox{overflow-x:auto;border:1px solid #e5e9f0;border-radius:8px;background:#fbfcfe;padding:8px}
+.roadmapSvgBox svg{display:block;max-width:100%;height:auto}
+.roadmapSvgBox [data-paper-key]{cursor:pointer}
+.roadmapSvgBox [data-paper-key]:hover rect{stroke:#1769e0;stroke-width:2}
+.roadmapTimeline{margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.roadmapTimelineCard{border:1px solid #e5e9f0;border-radius:8px;padding:10px 12px;background:#fff}
+.roadmapTimelineHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.roadmapTimelineHead a{color:#1769e0;cursor:pointer;text-decoration:none}
+.roadmapTimelineHead a:hover{text-decoration:underline}
+.roadmapTimelineGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 14px;font-size:13px;line-height:1.45}
+.roadmapYearBadge{display:inline-block;padding:2px 7px;border-radius:999px;background:#1f2937;color:#fff;font-size:11.5px;font-weight:700}
+.roadmapBadge{display:inline-block;padding:2px 7px;border-radius:999px;background:#eef2ff;color:#3730a3;font-size:11px;font-weight:600}
+.roadmapBadge.subtle{background:#f1f5f9;color:#475569}
+.roadmapSection{margin-top:14px}
+.roadmapSection h3{margin:0 0 8px;font-size:14.5px}
+.roadmapGapCard{border:1px solid #f0e6d2;background:#fffdf8;border-radius:8px;padding:9px 12px;margin-bottom:8px;font-size:13.5px;line-height:1.45}
+.roadmapCite{color:#1769e0;cursor:pointer;font-weight:600;text-decoration:none}
+.roadmapCite:hover{text-decoration:underline}
+.roadmapMilestoneRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;border:1px solid #eceff2;border-radius:8px;margin-bottom:6px;background:#fff}
+.roadmapMilestoneRow a{color:#1769e0;text-decoration:none}
+.roadmapMilestoneRow a:hover{text-decoration:underline}
+

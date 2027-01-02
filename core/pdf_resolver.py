@@ -7,7 +7,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 PMC_S3_BUCKET = 'https://pmc-oa-opendata.s3.amazonaws.com'
-_PMC_UA = 'Literature-Agent/2.3.3 (+legal-open-access-resolver)'
+_PMC_UA = 'Literature-Agent/2.4.0 (+legal-open-access-resolver)'
 
 
 def normalize_pmcid(value):
@@ -28,7 +28,7 @@ def safe_filename(name):
     return (x[:160] or 'paper') + '.pdf'
 
 
-def download_urls(meta, urls, download_dir):
+def download_urls(meta, urls, download_dir, timeout=15):
     d = Path(download_dir)
     d.mkdir(parents=True, exist_ok=True)
     path = d / safe_filename(meta.get('title'))
@@ -39,11 +39,14 @@ def download_urls(meta, urls, download_dir):
             continue
         try:
             req = urllib.request.Request(url, headers={'User-Agent': _PMC_UA})
-            with urllib.request.urlopen(req, timeout=45) as r:
-                data = r.read(60 * 1024 * 1024)
-            if data[:4] == b'%PDF':
-                path.write_bytes(data)
-                return path, source
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                # Fail fast on non-PDF responses (HTML login/challenge pages) before streaming body.
+                head = r.read(4)
+                if head != b'%PDF':
+                    continue
+                data = head + r.read(60 * 1024 * 1024 - 4)
+            path.write_bytes(data)
+            return path, source
         except Exception:
             continue
     return None, ''
@@ -99,7 +102,7 @@ def token_estimate(path):
             return 0
 
 
-def _json_url(url, timeout=20, headers=None):
+def _json_url(url, timeout=9, headers=None):
     h = {'User-Agent': _PMC_UA}
     h.update(headers or {})
     req = urllib.request.Request(url, headers=h)
@@ -137,7 +140,7 @@ def resolve_pmcid(meta, http_json=None):
         try:
             q = urllib.parse.urlencode({'ids': ident, 'format': 'json'})
             url = 'https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/?' + q
-            d = get_json(url, timeout=10)
+            d = get_json(url, timeout=8)
             for rec in (d.get('records') or []):
                 pid = normalize_pmcid(rec.get('pmcid') or '')
                 if pid:
@@ -158,7 +161,7 @@ def resolve_pmcid(meta, http_json=None):
             u = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?' + urllib.parse.urlencode(
                 {'query': qstr, 'format': 'json', 'pageSize': 5}
             )
-            d = get_json(u, timeout=12)
+            d = get_json(u, timeout=8)
             for r0 in (d.get('resultList') or {}).get('result') or []:
                 pid = normalize_pmcid(r0.get('pmcid') or '')
                 if pid:
@@ -399,7 +402,7 @@ def oa_candidates(meta, contact_email='', pmcid=None, http_json=None, http_bytes
     return out
 
 
-def download_candidates(meta, candidates, download_dir):
+def download_candidates(meta, candidates, download_dir, timeout=15):
     d = Path(download_dir)
     d.mkdir(parents=True, exist_ok=True)
     path = d / safe_filename(meta.get('title'))
@@ -408,11 +411,12 @@ def download_candidates(meta, candidates, download_dir):
     for c in candidates:
         try:
             req = urllib.request.Request(c['url'], headers={'User-Agent': _PMC_UA})
-            with urllib.request.urlopen(req, timeout=45) as r:
-                data = r.read(60 * 1024 * 1024)
-            # Strict %PDF magic check prevents HTML error/challenge pages masquerading as PDFs.
-            if data[:4] != b'%PDF':
-                continue
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                head = r.read(4)
+                # Strict %PDF magic check fails fast on HTML error/challenge pages.
+                if head != b'%PDF':
+                    continue
+                data = head + r.read(60 * 1024 * 1024 - 4)
             path.write_bytes(data)
             try:
                 import pymupdf

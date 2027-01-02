@@ -1087,6 +1087,256 @@ def run():
             )
             assert len(milestones) == 1 and milestones[0]["doi"] == "10.1/w99"
 
+            # 25. Research Roadmap service: collection, validation, versioning, milestones, SVG/Markdown export.
+            import xml.etree.ElementTree as ET
+            from core.roadmap_service import (
+                collect_roadmap_papers,
+                parse_and_validate_roadmap,
+                compute_roadmap_id,
+                save_roadmap_version,
+                list_roadmaps,
+                get_roadmap,
+                delete_roadmap,
+                scan_roadmap_milestones,
+                roadmap_to_svg,
+                roadmap_to_markdown,
+            )
+
+            rm_cache = {
+                "tree": [{"key": "C_RM", "name": "Vision & AI", "children": [], "items": []}],
+                "items": {
+                    "RM_1": {
+                        "key": "RM_1",
+                        "title": "Deep Residuals & Skip Paths <Baseline>",
+                        "year": "2015",
+                        "doi": "10.1/seed1",
+                        "collection_keys": ["C_RM"],
+                        "card": {
+                            "quick_meta": "Methods | CV | High",
+                            "problem": "Degradation in deep CNNs",
+                            "approach": "Residual identity skips",
+                            "results": "Top-5 error 3.57%",
+                            "limitations": "Large compute footprint",
+                            "keywords": "resnet, cnn",
+                        },
+                    },
+                    "RM_2": {
+                        "key": "RM_2",
+                        "title": "Attention Is All You Need",
+                        "year": "2017",
+                        "doi": "10.1/seed2",
+                        "collection_keys": ["C_RM"],
+                        "abstract": "Self-attention replaces recurrence for sequence transduction.",
+                    },
+                    "RM_3": {
+                        "key": "RM_3",
+                        "title": "Vision Transformers at Scale",
+                        "year": "2020",
+                        "doi": "10.1/rm3",
+                        "collection_keys": ["C_RM"],
+                    },
+                },
+            }
+            rm_papers = collect_roadmap_papers(rm_cache, collection_key="C_RM")
+            assert [p["key"] for p in rm_papers] == ["RM_1", "RM_2", "RM_3"]
+            assert [p["evidence_level"] for p in rm_papers] == ["research_card", "abstract", "metadata"]
+            rm_raw_json = json.dumps({
+                "title": "Vision Evolution & Gaps <v1>",
+                "summary": "From CNNs to ViT.",
+                "tracks": [{"id": "t1", "name": "Backbones & Attention"}],
+                "nodes": [
+                    {"paper_index": 1, "key": "RM_1", "track_id": "t1", "short_label": "ResNet & Skips", "bottleneck_addressed": "Vanishing depth", "methodological_leap": "Skip connections", "key_result": "3.57%", "remaining_limitation": "Local receptive field"},
+                    {"paper_index": 2, "key": "RM_2", "track_id": "t1", "short_label": "Transformer", "bottleneck_addressed": "Sequential RNN", "methodological_leap": "Self-attention", "key_result": "28.4 BLEU", "remaining_limitation": "Quadratic cost"},
+                    {"paper_index": 3, "key": "RM_3", "track_id": "t1", "short_label": "ViT <Scale>", "bottleneck_addressed": "Inductive bias", "methodological_leap": "Image patches", "key_result": "88.5% Top-1", "remaining_limitation": "Data hungry"},
+                ],
+                "links": [
+                    {"from_key": "RM_1", "to_key": "RM_2", "relation": "replaces", "bottleneck_addressed": "Sequential RNN", "leap": "Global context"},
+                    {"from_key": "RM_2", "to_key": "RM_3", "relation": "extends", "bottleneck_addressed": "Inductive bias", "leap": "Applied to patches"},
+                ],
+                "research_gaps": [
+                    {"title": "Data efficiency", "description": "ViTs need large pretraining.", "severity": "high", "paper_indices": [2, 3], "suggested_direction": "Hybrid inductive priors"},
+                ],
+            })
+            rm_parsed = parse_and_validate_roadmap(rm_raw_json, rm_papers)
+            assert len(rm_parsed["nodes"]) == 3 and len(rm_parsed["links"]) == 2 and len(rm_parsed["research_gaps"]) == 1
+            rid = compute_roadmap_id([p["key"] for p in rm_papers], scope_key="col:C_RM")
+            v1 = save_roadmap_version(rid, "col:C_RM", rm_parsed["title"], [p["key"] for p in rm_papers], {"result": rm_parsed, "sources": rm_papers}, db_path=db_path)
+            v2 = save_roadmap_version(rid, "col:C_RM", rm_parsed["title"], [p["key"] for p in rm_papers], {"result": rm_parsed, "sources": rm_papers}, db_path=db_path)
+            assert v1 == 1 and v2 == 2
+            assert any(r["id"] == rid and r["version_count"] == 2 for r in list_roadmaps(db_path=db_path))
+            rm_rec = get_roadmap(rid, db_path=db_path)
+            rm_miles = scan_roadmap_milestones(rm_rec, rm_cache, min_overlap=2, http_get=_mock_oa_get, db_path=db_path)
+            assert len(rm_miles) == 1 and rm_miles[0]["doi"] == "10.1/w99"
+            svg_out = roadmap_to_svg(rm_parsed, rm_papers)
+            ET.fromstring(svg_out)  # Must be strictly valid escaped XML.
+            assert "<title>" in svg_out and 'data-paper-key="RM_1"' in svg_out and "onclick=" not in svg_out.lower()
+            md_out = roadmap_to_markdown(rm_parsed, rm_papers, rm_miles)
+            assert "Vision Evolution & Gaps <v1>" in md_out and "Data efficiency" in md_out and "Foundational Ref" in md_out
+            assert delete_roadmap(rid, db_path=db_path)
+            assert get_roadmap(rid, db_path=db_path) is None
+
+            # 26. Vector index normalization, stale-model rebuild, lazy backfill, and cross-lingual recall.
+            from core.local_llm import normalize_ollama_model_name
+            from core.embeddings import normalize_embedding_model_id, ensure_scope_embeddings
+            from core.local_store import conn as _db_conn
+
+            assert normalize_ollama_model_name("bge-m3:latest") == "bge-m3"
+            assert normalize_ollama_model_name("bge-m3") == "bge-m3"
+            assert normalize_embedding_model_id("ollama", "bge-m3:latest") == "ollama:bge-m3"
+            assert normalize_embedding_model_id("ollama", "bge-m3") == "ollama:bge-m3"
+            with _db_conn(db_path) as _c:
+                _c.execute(
+                    "INSERT OR REPLACE INTO papers(item_key,title,abstract,record_text,embedding_model,embedding_json) VALUES(?,?,?,?,?,?)",
+                    ("STALE_NULL", "Null Embed Paper", "Abstract", "Null Embed Paper", None, None),
+                )
+                _c.execute(
+                    "INSERT OR REPLACE INTO papers(item_key,title,abstract,record_text,embedding_model,embedding_json) VALUES(?,?,?,?,?,?)",
+                    ("STALE_OLD", "Old Embed Paper", "Abstract", "Old Embed Paper", "sentence-transformers/all-MiniLM-L6-v2", json.dumps([1.0, 0.0])),
+                )
+                _c.execute(
+                    "INSERT OR REPLACE INTO papers(item_key,title,abstract,record_text,embedding_model,embedding_json) VALUES(?,?,?,?,?,?)",
+                    ("CL_1", "Data Curation Pipelines", "Automated dataset quality control and filtering.", "Data Curation Pipelines", None, None),
+                )
+            cl_cache = {
+                "tree": [],
+                "items": {
+                    "STALE_NULL": {"key": "STALE_NULL", "title": "Null Embed Paper", "abstract": "Abstract"},
+                    "STALE_OLD": {"key": "STALE_OLD", "title": "Old Embed Paper", "abstract": "Abstract"},
+                    "CL_1": {"key": "CL_1", "title": "Data Curation Pipelines", "abstract": "Automated dataset quality control and filtering."},
+                },
+            }
+            with patch("core.embeddings._resolve_embedder", return_value=("ollama:bge-m3", lambda _t: [0.6, 0.8])):
+                rebuilt = sync_cache_index(cl_cache, db_path=db_path, only_keys=["STALE_NULL", "STALE_OLD"])
+            assert rebuilt["indexed"] == 2
+            with _db_conn(db_path) as _c:
+                models = dict(_c.execute("SELECT item_key, embedding_model FROM papers WHERE item_key IN ('STALE_NULL','STALE_OLD','CL_1')").fetchall())
+            assert models["STALE_NULL"] == "ollama:bge-m3" and models["STALE_OLD"] == "ollama:bge-m3" and models["CL_1"] is None
+            with patch("core.embeddings._resolve_embedder", return_value=("ollama:bge-m3", lambda _t: [0.6, 0.8])):
+                bf = ensure_scope_embeddings(cl_cache, candidate_keys=["CL_1"], db_path=db_path)
+            assert bf["backfilled"] == 1
+            cl_rows, cl_stats = k_retrieve(
+                cl_cache,
+                "\u6570\u636e\u76d1\u62a4",
+                limit=5,
+                vector_scores={"CL_1": 0.72},
+            )
+            assert cl_stats["retrieval_mode"] == "hybrid_rrf"
+            assert cl_rows and cl_rows[0]["key"] == "CL_1"
+
+            # 27. PDF %PDF fast-fail, mirror metadata.json pmcid, and local Inbox fast write.
+            from core.pdf_resolver import download_candidates
+
+            read_sizes = []
+
+            class _HtmlTrapResp:
+                def read(self, n=-1):
+                    read_sizes.append(n)
+                    return b"<htm" if n == 4 else b"<html>blocked</html>"
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            dl_dir = tmp_path / "fast_fail_dl"
+            with patch.object(urllib.request, "urlopen", return_value=_HtmlTrapResp()):
+                got_pdf, _got_prov = download_candidates({"title": "Trap Paper"}, [{"source": "test", "url": "https://example.org/trap.pdf"}], dl_dir, timeout=15)
+            assert got_pdf is None and read_sizes == [4]
+
+            pmc_item, _ = lib.add_item(
+                {"title": "PMC Mirror Metadata Paper", "year": "2026", "pmcid": "PMC1234567"},
+                collection_keys=[lib.get_inbox_key(stale_settings)],
+                tags=["watch-agent"],
+                source_origin="watch",
+                deduplicate=True,
+                settings=stale_settings,
+            )
+            mirror_res = mirror.sync(stale_settings, force=True)
+            assert not mirror_res["skipped"]
+            meta_files = list(mirror_dir.rglob("metadata.json"))
+            assert any('"pmcid": "PMC1234567"' in mf.read_text(encoding="utf-8") for mf in meta_files)
+
+            # 28. S2 Tier-1 demotion without API key, quiet 429, milestone inference & smart_topic_clause.
+            import urllib.error
+            from core.source_router import route_sources, infer_milestone_year_and_anchor, smart_topic_clause
+
+            prev_s2_key = os.environ.pop("SEMANTIC_SCHOLAR_API_KEY", None)
+            try:
+                rt_nokey = route_sources({"mode": "TOPIC_DISCOVERY"}, "deep learning computer vision", "", ["openalex", "arxiv", "semantic_scholar", "crossref"])
+                assert "semantic_scholar" not in rt_nokey["tier1"] and "semantic_scholar" in rt_nokey["tier2"]
+                s2_mod._COOLDOWN_UNTIL = 0.0
+                http_429 = urllib.error.HTTPError("https://api.semanticscholar.org/", 429, "Too Many Requests", {"Retry-After": "60"}, io.BytesIO(b""))
+                with patch.object(urllib.request, "urlopen", side_effect=http_429):
+                    quiet_rows = s2_mod.search("vision transformers", max_results=5)
+                assert quiet_rows == [] and s2_mod.cooldown_remaining() > 0
+                os.environ["SEMANTIC_SCHOLAR_API_KEY"] = "test-s2-k1"
+                rt_key = route_sources({"mode": "TOPIC_DISCOVERY"}, "deep learning computer vision", "", ["openalex", "arxiv", "semantic_scholar", "crossref"])
+                assert "semantic_scholar" in rt_key["tier1"]
+            finally:
+                s2_mod._COOLDOWN_UNTIL = 0.0
+                if prev_s2_key is None:
+                    os.environ.pop("SEMANTIC_SCHOLAR_API_KEY", None)
+                else:
+                    os.environ["SEMANTIC_SCHOLAR_API_KEY"] = prev_s2_key
+
+            yf, yt, ancs = infer_milestone_year_and_anchor("\u4eceResNet\u5f00\u59cb\u7684\u8ba1\u7b97\u673a\u89c6\u89c9\u91cc\u7a0b\u7891")
+            assert yf == 2015 and yt is not None and "Deep Residual Learning for Image Recognition" in ancs
+            st_clause = smart_topic_clause("computer vision algorithm technology development")
+            assert "computer vision" in st_clause.lower() and not st_clause.startswith('"computer vision algorithm')
+
+            # 29. Percentage-scored multi-candidate filing recommendations + legacy compat.
+            score_catalog = [
+                {"key": "ROOT_REV", "path": "03_Review", "name": "03_Review", "parent": "", "role": "review"},
+                {"key": "SUB_DC", "path": "02_Methods -> Data_Curation", "name": "Data_Curation", "parent": "ROOT_M", "role": ""},
+                {"key": "SUB_BM", "path": "01_Research -> Biomarkers", "name": "Biomarkers", "parent": "ROOT_R", "role": ""},
+                {"key": "SUB_ML", "path": "02_Methods -> ML_Models", "name": "ML_Models", "parent": "ROOT_M", "role": ""},
+            ]
+            scored_raw = (
+                "Existing Folder: 01_Research -> Biomarkers (74%) ; 03_Review (99%) ; "
+                "02_Methods -> Data_Curation (92%) ; 02_Methods -> ML_Models (81%)\n"
+                "New Folder Suggestion: 03_Review -> LLM_Agents (65%) ; 02_Methods -> Quality_Control (88%)"
+            )
+            scored_rec = parse_filing_recommendations(scored_raw, existing_catalog=score_catalog)
+            assert [e["key"] for e in scored_rec["existing"]] == ["SUB_DC", "SUB_ML", "SUB_BM"]
+            assert [e["score"] for e in scored_rec["existing"]] == [92, 81, 74]
+            assert [n["path"] for n in scored_rec["suggested_new_scored"]] == ["02_Methods -> Quality_Control", "03_Review -> LLM_Agents"]
+            assert [n["score"] for n in scored_rec["suggested_new_scored"]] == [88, 65]
+            unscored_rec = parse_filing_recommendations("Existing Folder: 02_Methods -> Data_Curation\nNew Folder Suggestion: NONE", existing_catalog=score_catalog)
+            assert unscored_rec["existing"] == [{"key": "SUB_DC", "path": "02_Methods -> Data_Curation"}]
+
+            # 30. JS math/emphasis rendering via node + zero '0 LLM' / 'LLM call' UI audit.
+            import re
+            import subprocess
+            core_js_path = str(ROOT / "web" / "static" / "js" / "core.js")
+            node_script = (
+                "const fs=require('fs'),vm=require('vm');"
+                "const ctx={console,setTimeout,clearTimeout,document:{getElementById:()=>null,querySelector:()=>null},fetch:()=>Promise.resolve({})};"
+                "vm.createContext(ctx);"
+                f"vm.runInContext(fs.readFileSync({json.dumps(core_js_path)},'utf8'),ctx);"
+                "const sq1=ctx.mathEsc('\\\\sqrt{2/N}');"
+                "const sq2=ctx.mathEsc('\\u221a{2/N}');"
+                "const body=ctx.formatCardBody('*Ttr*, *Mbp*, *P* < 10^{-36}, Cortex_5, w_0, https://example.com/a*b*c');"
+                "const ok=sq1.includes('math-sqrt')&&sq1.includes('math-radicand')&&!sq1.includes('{')"
+                "&&sq2.includes('math-sqrt')&&sq2.includes('math-radicand')"
+                "&&body.includes('<em>Ttr</em>')&&body.includes('<em>Mbp</em>')&&body.includes('<em>P</em>')"
+                "&&body.includes('10<sup>-36</sup>')&&body.includes('Cortex_5')&&body.includes('w<sub>0</sub>')"
+                "&&body.includes('href=\"https://example.com/a*b*c\"');"
+                "if(!ok){console.error(JSON.stringify({sq1,sq2,body}));process.exit(1);}"
+            )
+            node_res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+            assert node_res.returncode == 0, f"node math/emphasis test failed: {node_res.stderr}"
+
+            for ui_rel in (
+                "web/templates/dashboard.html",
+                "web/static/js/knowledge.js",
+                "web/static/js/comparison.js",
+                "web/static/js/library-paper.js",
+                "web/static/js/roadmap.js",
+            ):
+                ui_txt = (ROOT / ui_rel).read_text(encoding="utf-8")
+                assert not re.search(r"\b0\s+LLM\b|\bLLM\s+calls?\b", ui_txt, re.I), f"Found quota label in {ui_rel}"
+
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None

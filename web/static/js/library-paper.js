@@ -112,7 +112,7 @@ function renderLibrary(){
   if(sumEl)sumEl.textContent=st.active?`${_countUniqueFiltered(view)} match(es)`:'';
   libraryTree.innerHTML=view.map(n=>libraryFolder(n,0,st.active)).join('')||(st.active?'<div class="muted" style="padding:8px">No matching papers. Click Reset to show all.</div>':'No folders yet.');
 }
-function renameFolderTree(nodes,parts=[]){return nodes.filter(n=>n.key!=='__unfiled__').map(n=>{let p=[...parts,n.name];let safeName=esc(n.name).replaceAll("'","&#39;");let delBtn=n.role==='inbox'?'':`<button class="dangerbtn smallbtn" onclick="deleteFolder('${n.key}','${safeName}')">Delete</button>`;return `<div><div class="locrow"><span class="twisty">${(n.children||[]).length?'⌄':''}</span><span class="locname">📁 ${esc(n.name)} <span class="muted">${esc(p.join(' -> '))}</span></span><span class="folderActions"><button class="secondary smallbtn" onclick="exportFolderBibtex('${n.key}','${safeName}')">Export .bib</button><button class="secondary smallbtn" onclick="renameFolder('${n.key}','${safeName}')">Rename</button>${delBtn}</span></div><div class="locchildren">${renameFolderTree(n.children||[],p)}</div></div>`}).join('')}
+function renameFolderTree(nodes,parts=[]){return nodes.filter(n=>n.key!=='__unfiled__').map(n=>{let p=[...parts,n.name];let safeName=esc(n.name).replaceAll("'","&#39;");let rmBtn=n.role==='inbox'?'':`<button class="secondary smallbtn" onclick="closeModal('renameModal');generateRoadmapFromFolder('${n.key}','${safeName}')">Roadmap</button>`;let delBtn=n.role==='inbox'?'':`<button class="dangerbtn smallbtn" onclick="deleteFolder('${n.key}','${safeName}')">Delete</button>`;return `<div><div class="locrow"><span class="twisty">${(n.children||[]).length?'⌄':''}</span><span class="locname">📁 ${esc(n.name)} <span class="muted">${esc(p.join(' -> '))}</span></span><span class="folderActions">${rmBtn}<button class="secondary smallbtn" onclick="exportFolderBibtex('${n.key}','${safeName}')">Export .bib</button><button class="secondary smallbtn" onclick="renameFolder('${n.key}','${safeName}')">Rename</button>${delBtn}</span></div><div class="locchildren">${renameFolderTree(n.children||[],p)}</div></div>`}).join('')}
 function openRenameManager(){renameTree.innerHTML=renameFolderTree(treeData);renameMsg.textContent='';openModal('renameModal')}
 async function renameFolder(key,oldName){let name=prompt('New folder name:',oldName);if(name===null)return;name=name.trim();if(!name||name===oldName)return;try{renameMsg.textContent='Renaming…';let x=await api('/collections/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,name})});renameMsg.textContent=x.message+' ✓';showToast(x.message||('Renamed to '+name),'ok');await waitForCache();await refreshTrees();renameTree.innerHTML=renameFolderTree(treeData)}catch(e){renameMsg.textContent='Error: '+e.message;showToast('Rename failed: '+e.message,'err')}}
 let missingPdfRows=[],missingPdfSelected=new Set();
@@ -160,7 +160,7 @@ function paperTagsHtml(tags){let a=(tags||[]).map(x=>typeof x==='string'?x:(x.ta
 async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});showToast('Added tag: '+t.trim(),'ok');await selectItem(selectedKey)}catch(e){showToast('Could not add tag: '+e.message,'err')}}
 async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});showToast('Removed tag: '+t,'ok');await selectItem(selectedKey)}catch(e){showToast('Could not remove tag: '+e.message,'err')}}
 
-function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._currentPaperPmcUrl=r.pmc_url||'';window._paperNextAction=na;
+function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._currentPaperPmcUrl=r.pmc_url||'';window._paperNextAction=na;window._currentPaperHasPdfOrPmc=!!(r.has_pdf||r.pmcid);window._currentPaperCanAnalyze=!!(r.has_pdf||r.pmcid||String(r.abstract||'').trim().length>=80);
 let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':(r.card_evidence==='full_text_xml'?'PMC XML Card':'Research Card')):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
 let cls=[cl.paper_type,cl.research_area].filter(Boolean).map(v=>`<span class="paperBadge subtle">${esc(v)}</span>`).join('');
 let pmcFact=r.pmcid?`<div><b>PMC</b> ${esc(r.pmcid)}${r.pmc_url?` · <a href="${esc(r.pmc_url)}" target="_blank" rel="noopener noreferrer">Open on PMC</a>`:''}</div>`:'';
@@ -168,9 +168,10 @@ paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div clas
 let nb=document.getElementById('paperNotesBox'),ni=document.getElementById('paperNotesInput'),nm=document.getElementById('paperNotesMsg');
 if(nb&&ni){nb.style.display='block';ni.value=r.user_notes||'';if(nm)nm.textContent=''}
 let acts=x.activity||[], comps=x.comparisons||[];paperActivity.style.display='block';paperActivity.innerHTML=`<div class="paperSectionTitle">Activity</div>${acts.length?acts.map(a=>`<div class="paperActivityRow">✓ ${esc(a.label)}</div>`).join(''):'<div class="muted">No saved analyses yet.</div>'}${comps.length?`<div class="paperComparisonLinks">${comps.map(q=>`<a onclick="openSavedComparison('${q.id}')">${esc(q.label)}</a>`).join('')}</div>`:''}<div class="paperNext"><b>Next</b> ${esc(na.reason||'')}</div>`;
-let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let pmcb=document.getElementById('paperPmcBtn');if(pmcb)pmcb.style.display=window._currentPaperPmcUrl?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
+let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'}let rbn=document.getElementById('paperReanalyzeBtn');if(rbn)rbn.style.display=(r.has_card&&window._currentPaperCanAnalyze&&na.kind!=='ready'&&na.kind!=='upgrade')?'inline-block':'none';let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let pmcb=document.getElementById('paperPmcBtn');if(pmcb)pmcb.style.display=window._currentPaperPmcUrl?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
 if(c){renderResearchCard(c);showRecommendation(x.filing_recommendations||null,c.recommended_collection||'')}else{inlineCard.innerHTML='<div class="paperNoCard"><b>Research Card</b><br><span class="muted">No Research Card yet.</span></div>';recommend.classList.add('hidden')}
 }
+async function reanalyzeCurrentPaper(){if(!selectedKey)return;let b=document.getElementById('paperReanalyzeBtn'),old=b?b.textContent:'Re-analyze',keyAtStart=selectedKey;if(b){b.disabled=true;b.textContent='Working…'}paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting re-analysis…</div>';try{let endpoint=window._currentPaperHasPdfOrPmc?'/process/manual':'/process/abstract';let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force:true})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Re-analysis started')+'</div>';let finStatus=await waitForManualJob(r.item_key||keyAtStart);if(finStatus&&finStatus.finished_at)markJobToastHandled(finStatus.finished_at);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart);showToast((finStatus&&finStatus.last_result)||'Paper re-analysis complete','ok')}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Re-analysis failed: '+esc(e.message)+'</div>';showToast('Re-analysis failed: '+e.message,'err')}finally{if(b){b.disabled=false;b.textContent=old}}}
 async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._paperNextAction||{}).kind;if(a==='find_pdf'){await openPdfRecovery();missingPdfSelected.clear();missingPdfSelected.add(selectedKey);renderMissingPdfs();return}if(a==='file'){openLocation();return}let b=document.getElementById('paperPrimaryBtn'),old=b.textContent,keyAtStart=selectedKey;b.disabled=true;b.textContent='Working…';paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting…</div>';try{let endpoint=a==='analyze_abstract'?'/process/abstract':'/process/manual';let force=(a==='ready'||a==='upgrade');let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Analysis started')+'</div>';let finStatus=await waitForManualJob(r.item_key||keyAtStart);if(finStatus&&finStatus.finished_at)markJobToastHandled(finStatus.finished_at);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart);showToast((finStatus&&finStatus.last_result)||'Paper analysis complete','ok')}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Analysis failed: '+esc(e.message)+'</div>';showToast('Analysis failed: '+e.message,'err')}finally{b.disabled=false;if(b.textContent==='Working…')b.textContent=old}}
 async function waitForManualJob(k){let seen=false,lastStage='';for(let i=0;i<420;i++){await new Promise(r=>setTimeout(r,500));let s=await api('/status');if(s.stage_message&&s.stage_message!==lastStage){lastStage=s.stage_message;paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(s.stage_message)+'</div>'}if(s.running){seen=true;continue}if(seen||s.finished_at){if(s.last_error){markJobToastHandled(s.finished_at);throw Error(s.last_error)}return s}}throw Error('Analysis status polling timed out')}
 function openCard(){if(!selectedKey)return;openModal('cardModal')}
@@ -235,34 +236,46 @@ function resolveRecommendationRoot(path){
 }
 function showRecommendation(recData,rawFallback=''){
   const isSubfolder=p=>String(p||'').split(' -> ').map(s=>s.trim()).filter(Boolean).length>=2;
+  const sortDesc=arr=>arr.slice().sort((a,b)=>{
+    const sa=(a.score!==undefined&&a.score!==null)?Number(a.score):-1;
+    const sb=(b.score!==undefined&&b.score!==null)?Number(b.score):-1;
+    return sb-sa;
+  });
+  const scoreBadge=sc=>(sc!==undefined&&sc!==null&&Number.isFinite(Number(sc)))?`<span class="recScoreBadge">${Math.round(Number(sc))}%</span>`:'';
   let existing=[],suggestedNew=[];
-  if(recData&&typeof recData==='object'&&(Array.isArray(recData.existing)||Array.isArray(recData.suggested_new))){
+  if(recData&&typeof recData==='object'&&(Array.isArray(recData.existing)||Array.isArray(recData.suggested_new)||Array.isArray(recData.suggested_new_scored))){
     existing=(recData.existing||[]).filter(ex=>ex&&isSubfolder(ex.path));
-    suggestedNew=(recData.suggested_new||[]).filter(isSubfolder);
+    if(Array.isArray(recData.suggested_new_scored)&&recData.suggested_new_scored.length){
+      suggestedNew=recData.suggested_new_scored.filter(x=>x&&isSubfolder(x.path)).map(x=>({path:x.path,score:x.score}));
+    }else{
+      suggestedNew=(recData.suggested_new||[]).filter(isSubfolder).map(p=>({path:p,score:null}));
+    }
   }else{
     let raw=typeof recData==='string'?recData:rawFallback;
     let paths=recommendationPaths(raw).map(resolveRecommendationRoot).filter(isSubfolder);
     for(const p of paths){
       let ex=collectionRows.find(x=>x.path.toLowerCase()===p.toLowerCase());
-      if(ex)existing.push({key:ex.key,path:ex.path});
-      else if(!/^(?:none|n\/a|na|-)$/i.test(p))suggestedNew.push(p);
+      if(ex)existing.push({key:ex.key,path:ex.path,score:null});
+      else if(!/^(?:none|n\/a|na|-)$/i.test(p))suggestedNew.push({path:p,score:null});
     }
   }
+  existing=sortDesc(existing);
+  suggestedNew=sortDesc(suggestedNew);
   if(!existing.length&&!suggestedNew.length){recommend.classList.add('hidden');return}
   recommend.classList.remove('hidden');
-  window._recNewPaths=suggestedNew.slice();
+  window._recNewPaths=suggestedNew.map(x=>x.path);
   let html='<b>★ AI Filing Recommendations</b>';
-  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Best Existing Subfolder</div>';
+  html+='<div class="recGroup"><div class="muted" style="font-weight:600;margin-bottom:4px">Matching Existing Subfolders</div>';
   if(existing.length){
-    html+=existing.map(ex=>`<div style="margin-top:5px"><span class="recBadgeExisting">Existing</span>${esc(ex.path)} <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`).join('');
+    html+=existing.map(ex=>`<div style="margin-top:5px"><span class="recBadgeExisting">Existing</span>${scoreBadge(ex.score)}${esc(ex.path)} <button class="smallbtn" onclick="addRec('${ex.key}')">Select</button></div>`).join('');
   }else{
     html+='<div class="muted" style="margin-top:3px">No closely matching existing subfolder.</div>';
   }
   html+='</div>';
   if(suggestedNew.length){
-    let newLabel=existing.length?'Optional New Suggestion':'Suggested New Subfolder';
+    let newLabel=existing.length?'Optional New Suggestions':'Suggested New Subfolders';
     html+=`<div class="recGroup" style="border-top:1px solid #f2dfb3;padding-top:6px"><div class="muted" style="font-weight:600;margin-bottom:4px">${newLabel}</div>`;
-    html+=suggestedNew.map((p,i)=>`<div style="margin-top:5px"><span class="recBadgeNew">New</span>${esc(p)} <button class="smallbtn" onclick="createRecByIndex(${i})">Create &amp; select</button></div>`).join('');
+    html+=suggestedNew.map((item,i)=>`<div style="margin-top:5px"><span class="recBadgeNew">New</span>${scoreBadge(item.score)}${esc(item.path)} <button class="smallbtn" onclick="createRecByIndex(${i})">Create &amp; select</button></div>`).join('');
     html+='</div>';
   }
   recommend.innerHTML=html;
@@ -289,7 +302,7 @@ async function findRelated(force=false){
     let r=await fetch('/related/'+encodeURIComponent(key)+(force?'?refresh=1':''),{signal:controller.signal});
     let text=await r.text(),x;try{x=JSON.parse(text)}catch(_){throw Error('Expected JSON from Related Papers, got '+text.slice(0,180))}
     if(!r.ok)throw Error(x.message||x.error||r.status); if(rid!==relatedRequestId)return;
-    let meta=`Entire Library · ${esc(x.screened_locally||0)} papers screened locally · ${esc(x.candidates||0)} candidates · ${esc(x.gemini_calls||0)} LLM call${Number(x.gemini_calls||0)===1?'':'s'}${x.cached?' · saved result':''}`;
+    let meta=`Entire Library · ${esc(x.screened_locally||0)} papers screened locally · ${esc(x.candidates||0)} candidates${x.cached?' · saved result':''}`;
     if(x.degraded)meta+=' · local fallback';
     let notice=x.degraded&&x.degradation_reason?`<div class="warn" style="margin:7px 0">${esc(x.degradation_reason)}</div>`:'';
     let rows=(x.related||[]).map(r=>`<div class="relatedRow" onclick="selectItem('${r.key}')"><div><b>${esc(r.title)}</b> ${esc(r.year||'')}</div><div class="muted">${esc(String(r.relationship||'').replaceAll('-',' '))} · ${esc(r.score)}/100 · ${esc(r.evidence||'metadata')}</div><div>${esc(r.reason||'')}</div></div>`).join('');
@@ -726,7 +739,7 @@ async function loadCitations(){
   let sortEl=document.getElementById('citationsSort');
   let sortVal=sortEl?sortEl.value:'citations';
   let mEl=document.getElementById('citationsMsg'),lEl=document.getElementById('citationsList');
-  if(mEl)mEl.textContent='Fetching citations from OpenAlex (0 LLM calls)…';
+  if(mEl)mEl.textContent='Fetching citations from OpenAlex…';
   if(lEl)lEl.innerHTML='';
   try{
     let x=await api('/item/'+encodeURIComponent(_citationsState.itemKey)+'/citations?sort='+encodeURIComponent(sortVal)+'&limit=30');
@@ -737,7 +750,7 @@ async function loadCitations(){
       return;
     }
     let refs=(x.references||[]).length,cited=(x.cited_by||[]).length;
-    if(mEl)mEl.textContent=`${refs} reference(s) · ${cited} citing paper(s) · 0 LLM calls`;
+    if(mEl)mEl.textContent=`${refs} reference(s) · ${cited} citing paper(s)`;
     renderCitationsList();
   }catch(e){
     if(mEl)mEl.textContent='Failed to load citations: '+e.message;

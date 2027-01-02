@@ -12,6 +12,17 @@ def _clamp_num_ctx(val):
         n=16384
     return max(2048,min(131072,n))
 
+def normalize_ollama_model_name(name, provider='ollama'):
+    """Canonicalize Ollama model names so e.g. 'bge-m3' and 'bge-m3:latest' match."""
+    s = str(name or '').strip()
+    if not s:
+        return ''
+    if str(provider or 'ollama').strip().lower() == 'ollama':
+        if s.lower().endswith(':latest'):
+            return s[:-7].strip()
+    return s
+
+
 def _l2_normalize(vec):
     vals=[float(v) for v in (vec or [])]
     norm=math.sqrt(sum(v*v for v in vals))
@@ -103,25 +114,46 @@ class LocalLLM:
         if not emb_model:
             raise ValueError('Local embedding model is not configured')
         payload_text=str(text or '')[:12000]
+        req_timeout=timeout or 30
         if self.config['provider']=='ollama':
-            try:
-                data=self._request('/api/embed',{'model':emb_model,'input':payload_text},timeout=timeout or 30)
-                embs=data.get('embeddings')
-                if isinstance(embs,list) and embs and isinstance(embs[0],list) and embs[0]:
-                    return _l2_normalize(embs[0])
-                emb=data.get('embedding')
-                if isinstance(emb,list) and emb:
-                    return _l2_normalize(emb)
-            except Exception:
-                pass
-            data=self._request('/api/embeddings',{'model':emb_model,'prompt':payload_text},timeout=timeout or 30)
-            emb=data.get('embedding')
-            if not (isinstance(emb,list) and emb):
-                raise RuntimeError('Ollama returned an empty embedding vector')
-            return _l2_normalize(emb)
+            candidates=[emb_model]
+            if ':' not in emb_model:
+                candidates.append(emb_model+':latest')
+            elif emb_model.lower().endswith(':latest'):
+                base_name=emb_model[:-7].strip()
+                if base_name and base_name not in candidates:
+                    candidates.append(base_name)
+            last_exc=None
+            for cand_model in candidates:
+                saw_404=False
+                for path, payload in (
+                    ('/api/embed', {'model': cand_model, 'input': payload_text}),
+                    ('/api/embeddings', {'model': cand_model, 'prompt': payload_text}),
+                ):
+                    try:
+                        data=self._request(path, payload, timeout=req_timeout)
+                        embs=data.get('embeddings')
+                        if isinstance(embs,list) and embs and isinstance(embs[0],list) and embs[0]:
+                            return _l2_normalize(embs[0])
+                        emb=data.get('embedding')
+                        if isinstance(emb,list) and emb:
+                            return _l2_normalize(emb)
+                        last_exc=RuntimeError(f'Ollama {path} returned an empty embedding vector for model {cand_model}')
+                    except urllib.error.HTTPError as exc:
+                        last_exc=exc
+                        if exc.code==404:
+                            saw_404=True
+                        elif exc.code==400:
+                            # Context-length or bad request error; surface directly for caller truncation retry.
+                            raise
+                    except Exception as exc:
+                        last_exc=exc
+                if not saw_404 and last_exc is not None:
+                    break
+            raise RuntimeError(f'Ollama embedding failed for {emb_model}: {last_exc}') from last_exc
         ep=str(self.config.get('endpoint') or '').rstrip('/')
         path='/embeddings' if ep.endswith('/v1') else '/v1/embeddings'
-        data=self._request(path,{'model':emb_model,'input':payload_text},timeout=timeout or 30)
+        data=self._request(path,{'model':emb_model,'input':payload_text},timeout=req_timeout)
         rows=data.get('data') or []
         emb=rows[0].get('embedding') if rows and isinstance(rows[0],dict) else None
         if not (isinstance(emb,list) and emb):
