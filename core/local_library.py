@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .local_store import conn
+from .pdf_resolver import normalize_pmcid, pmc_article_url
 
 ROLE_ORDER = ("inbox", "research", "methods", "review", "projects")
 ROLE_PREFIX = {
@@ -87,7 +88,7 @@ def safe_pdf_filename(name):
 
 
 def parse_identifier(raw):
-    """Classify a raw identifier string as DOI, arXiv ID, or PMID."""
+    """Classify a raw identifier string as DOI, arXiv ID, PMCID, or PMID."""
     text = str(raw or "").strip()
     if not text:
         return {}
@@ -99,6 +100,12 @@ def parse_identifier(raw):
         aid = normalize_arxiv(text)
         if aid:
             return {"arxiv_id": aid}
+    if re.fullmatch(r"(?:pmcid\s*[:=]?\s*)?PMC\d{4,12}", text, re.I) or re.search(
+        r"pmc\.ncbi\.nlm\.nih\.gov/articles/(PMC\d{4,12})", text, re.I
+    ):
+        pmcid = normalize_pmcid(text)
+        if pmcid:
+            return {"pmcid": pmcid}
     if re.fullmatch(r"(?:pmid\s*[:=]?\s*)?\d{4,10}", text, re.I):
         pid = normalize_pmid(text)
         if pid:
@@ -217,11 +224,12 @@ def _openalex_abstract(inv):
     return " ".join(w for _, w in pairs).strip()
 
 
-def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
+def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid="", pmcid=""):
     """Fetch paper metadata from Crossref / OpenAlex / Europe PMC / arXiv without an LLM."""
     doi = normalize_doi(doi)
     arxiv_id = normalize_arxiv(arxiv_id)
     pmid = normalize_pmid(pmid)
+    pmcid = normalize_pmcid(pmcid)
 
     if doi:
         qdoi = urllib.parse.quote(doi, safe="")
@@ -254,21 +262,31 @@ def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
                     "journal": journal,
                     "doi": doi,
                     "pmid": "",
+                    "pmcid": pmcid,
                     "arxiv_id": arxiv_id,
                     "url": str(msg.get("URL") or f"https://doi.org/{doi}"),
                     "abstract": abstract,
                     "source": "Crossref",
                 }
-                if not abstract:
-                    # Try OpenAlex or Europe PMC to fill missing abstract.
+                if not abstract or not result.get("pmcid"):
+                    # Try OpenAlex or Europe PMC to fill missing abstract / PMCID.
                     oa = _fetch_openalex_by_doi(doi)
-                    if oa and oa.get("abstract"):
-                        result["abstract"] = oa["abstract"]
-                    else:
+                    if oa:
+                        if not result["abstract"] and oa.get("abstract"):
+                            result["abstract"] = oa["abstract"]
+                        if not result["pmid"] and oa.get("pmid"):
+                            result["pmid"] = oa["pmid"]
+                        if not result["pmcid"] and oa.get("pmcid"):
+                            result["pmcid"] = oa["pmcid"]
+                    if not result["abstract"] or not result.get("pmcid"):
                         epmc = _fetch_europe_pmc(f"DOI:{doi}")
-                        if epmc and epmc.get("abstract"):
-                            result["abstract"] = epmc["abstract"]
-                            result["pmid"] = epmc.get("pmid", "")
+                        if epmc:
+                            if not result["abstract"] and epmc.get("abstract"):
+                                result["abstract"] = epmc["abstract"]
+                            if not result["pmid"] and epmc.get("pmid"):
+                                result["pmid"] = epmc.get("pmid", "")
+                            if not result["pmcid"] and epmc.get("pmcid"):
+                                result["pmcid"] = epmc.get("pmcid", "")
                 return result
         except Exception:
             pass
@@ -307,6 +325,7 @@ def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
                         "journal": "arXiv",
                         "doi": normalize_doi(doi_el),
                         "pmid": "",
+                        "pmcid": "",
                         "arxiv_id": arxiv_id,
                         "url": f"https://arxiv.org/abs/{arxiv_id}",
                         "abstract": abstract,
@@ -314,6 +333,13 @@ def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
                     }
         except Exception:
             pass
+
+    if pmcid:
+        epmc = _fetch_europe_pmc(f"PMCID:{pmcid}")
+        if epmc:
+            if not epmc.get("pmcid"):
+                epmc["pmcid"] = pmcid
+            return epmc
 
     if pmid:
         epmc = _fetch_europe_pmc(f"EXT_ID:{pmid}")
@@ -333,10 +359,12 @@ def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
                 authors = [a.get("name", "") for a in (rec.get("authors") or []) if a.get("name")]
                 published = str(rec.get("pubdate") or rec.get("sortpubdate") or "").strip()
                 doi_val = ""
+                pmcid_val = ""
                 for aid in rec.get("articleids") or []:
                     if aid.get("idtype") == "doi":
                         doi_val = normalize_doi(aid.get("value"))
-                        break
+                    elif aid.get("idtype") == "pmc":
+                        pmcid_val = normalize_pmcid(aid.get("value"))
                 return {
                     "title": title,
                     "authors": normalize_authors(authors),
@@ -345,6 +373,7 @@ def fetch_metadata_by_identifier(doi="", arxiv_id="", pmid=""):
                     "journal": str(rec.get("fulljournalname") or rec.get("source") or "").strip(),
                     "doi": doi_val,
                     "pmid": pmid,
+                    "pmcid": pmcid_val,
                     "arxiv_id": "",
                     "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
                     "abstract": "",
@@ -370,6 +399,7 @@ def _fetch_openalex_by_doi(doi):
                 authors.append(nm)
         pub_date = str(w.get("publication_date") or w.get("publication_year") or "").strip()
         journal = str((((w.get("primary_location") or {}).get("source") or {}).get("display_name") or "")).strip()
+        ids = w.get("ids") or {}
         return {
             "title": title,
             "authors": normalize_authors(authors),
@@ -377,7 +407,8 @@ def _fetch_openalex_by_doi(doi):
             "published": pub_date,
             "journal": journal,
             "doi": normalize_doi(w.get("doi") or doi),
-            "pmid": normalize_pmid(((w.get("ids") or {}).get("pmid") or "")),
+            "pmid": normalize_pmid(ids.get("pmid") or ""),
+            "pmcid": normalize_pmcid(ids.get("pmcid") or ""),
             "arxiv_id": "",
             "url": f"https://doi.org/{doi}",
             "abstract": _openalex_abstract(w.get("abstract_inverted_index")),
@@ -405,6 +436,12 @@ def _fetch_europe_pmc(query):
         published = str(r.get("firstPublicationDate") or r.get("pubYear") or "").strip()
         doi = normalize_doi(r.get("doi") or "")
         pmid = normalize_pmid(r.get("pmid") or "")
+        pmcid = normalize_pmcid(r.get("pmcid") or "")
+        fallback_url = (
+            f"https://doi.org/{doi}"
+            if doi
+            else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else pmc_article_url(pmcid))
+        )
         return {
             "title": title,
             "authors": normalize_authors(authors),
@@ -413,8 +450,9 @@ def _fetch_europe_pmc(query):
             "journal": str(r.get("journalTitle") or "").strip(),
             "doi": doi,
             "pmid": pmid,
+            "pmcid": pmcid,
             "arxiv_id": "",
-            "url": f"https://doi.org/{doi}" if doi else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""),
+            "url": fallback_url,
             "abstract": _strip_markup(r.get("abstractText") or ""),
             "source": "Europe PMC",
         }
@@ -563,6 +601,10 @@ def inspect_pdf_document(pdf_path, fallback_filename=None, injected_text=None, i
         r"\bPMID\s*[:=]?\s*(\d{4,10})\b", full_blob, re.I
     )
     pmid = normalize_pmid(pmid_match.group(1)) if pmid_match else ""
+    pmcid_match = re.search(r"\b(PMC\d{4,12})\b", priority_blob, re.I) or re.search(
+        r"\b(PMC\d{4,12})\b", full_blob, re.I
+    )
+    pmcid = normalize_pmcid(pmcid_match.group(1)) if pmcid_match else ""
 
     # Candidate title from PDF metadata or top lines of page 1.
     detected_title = ""
@@ -593,6 +635,7 @@ def inspect_pdf_document(pdf_path, fallback_filename=None, injected_text=None, i
         "candidate_dois": candidate_dois,
         "arxiv_id": arxiv_id,
         "pmid": pmid,
+        "pmcid": pmcid,
         "page_count": page_count,
         "first_page_text": first_page_text,
         "first_pages_text": first_pages_text,
@@ -609,7 +652,7 @@ def extract_pdf_metadata(
     injected_text=None,
     injected_info=None,
 ):
-    """Extract DOI/arXiv/PMID/title from pages 1-2 with stray-DOI cross-check."""
+    """Extract DOI/arXiv/PMID/PMCID/title from pages 1-2 with stray-DOI cross-check."""
     inspected = inspect_pdf_document(
         pdf_path,
         fallback_filename=fallback_filename,
@@ -624,6 +667,7 @@ def extract_pdf_metadata(
         "journal": "",
         "doi": inspected["doi"],
         "pmid": inspected["pmid"],
+        "pmcid": inspected["pmcid"],
         "arxiv_id": inspected["arxiv_id"],
         "url": "",
         "abstract": "",
@@ -673,12 +717,14 @@ def extract_pdf_metadata(
                         "title": enriched.get("title") or "",
                         "doi": normalize_doi(enriched.get("doi") or ""),
                         "pmid": normalize_pmid(enriched.get("pmid") or ""),
+                        "pmcid": normalize_pmcid(enriched.get("pmcid") or ""),
                         "abstract": enriched.get("abstract") or "",
                     }
                 elif enriched:
                     cand = {
                         "doi": normalize_doi(enriched.get("doi") or ""),
                         "pmid": normalize_pmid(enriched.get("pmid") or ""),
+                        "pmcid": normalize_pmcid(enriched.get("pmcid") or ""),
                         "abstract": enriched.get("abstract") or "",
                     }
                 if cand and cand.get("title") and has_text:
@@ -690,7 +736,7 @@ def extract_pdf_metadata(
                 pass
 
         if found:
-            for k in ("title", "authors", "year", "published", "journal", "doi", "pmid", "arxiv_id", "url", "abstract"):
+            for k in ("title", "authors", "year", "published", "journal", "doi", "pmid", "pmcid", "arxiv_id", "url", "abstract"):
                 val = found.get(k)
                 if k == "authors" and val:
                     meta["authors"] = normalize_authors(val)
@@ -1149,6 +1195,7 @@ class LocalLibrary:
         doi = normalize_doi(meta.get("doi") or meta.get("DOI"))
         arxiv_id = normalize_arxiv(meta.get("arxiv_id") or "")
         pmid = normalize_pmid(meta.get("pmid") or "")
+        pmcid = normalize_pmcid(meta.get("pmcid") or meta.get("PMCID") or "")
         title = normalize_title(meta.get("title") or "")
         year = extract_year(meta.get("year") or meta.get("published") or meta.get("date") or "")
         with self._conn() as c:
@@ -1167,6 +1214,10 @@ class LocalLibrary:
                     return row["item_key"]
             if pmid:
                 row = c.execute("SELECT item_key FROM items WHERE pmid=? AND pmid<>''", (pmid,)).fetchone()
+                if row:
+                    return row["item_key"]
+            if pmcid:
+                row = c.execute("SELECT item_key FROM items WHERE upper(pmcid)=? AND pmcid<>''", (pmcid,)).fetchone()
                 if row:
                     return row["item_key"]
             if title and len(title) >= 8:
@@ -1219,6 +1270,7 @@ class LocalLibrary:
                 card = parsed
         has_pdf = any(self._resolve_attachment_path(a["file_path"]).is_file() for a in atts)
         summarized = bool(card) or any(t.lower() == AI_TAG.lower() for t in tags)
+        pmcid = normalize_pmcid(d.get("pmcid") or "")
         return {
             "key": ik,
             "item_key": ik,
@@ -1234,6 +1286,8 @@ class LocalLibrary:
             "journal": d["journal"] or "",
             "doi": d["doi"] or "",
             "pmid": d["pmid"] or "",
+            "pmcid": pmcid,
+            "pmc_url": pmc_article_url(pmcid),
             "arxiv_id": d["arxiv_id"] or "",
             "url": d["url"] or "",
             "abstract": d["abstract"] or "",
@@ -1261,6 +1315,7 @@ class LocalLibrary:
         doi = normalize_doi(meta.get("doi") or meta.get("DOI"))
         arxiv_id = normalize_arxiv(meta.get("arxiv_id") or "")
         pmid = normalize_pmid(meta.get("pmid") or "")
+        pmcid = normalize_pmcid(meta.get("pmcid") or meta.get("PMCID") or "")
         title = str(meta.get("title") or "").strip() or "Untitled"
         published = str(meta.get("published") or meta.get("date") or meta.get("year") or "").strip()
         year = extract_year(meta.get("year") or published)
@@ -1273,6 +1328,8 @@ class LocalLibrary:
             url = f"https://arxiv.org/abs/{arxiv_id}"
         elif not url and pmid:
             url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+        elif not url and pmcid:
+            url = pmc_article_url(pmcid)
         abstract = str(meta.get("abstract") or meta.get("abstractNote") or "").strip()
         item_type = str(meta.get("item_type") or meta.get("itemType") or "journalArticle").strip() or "journalArticle"
         user_notes = str(meta.get("user_notes") or "").strip()
@@ -1283,7 +1340,7 @@ class LocalLibrary:
 
         if deduplicate:
             existing_key = self.find_duplicate(
-                {"title": title, "year": year, "published": published, "doi": doi, "arxiv_id": arxiv_id, "pmid": pmid, "url": url}
+                {"title": title, "year": year, "published": published, "doi": doi, "arxiv_id": arxiv_id, "pmid": pmid, "pmcid": pmcid, "url": url}
             )
             if existing_key:
                 now = _now_iso()
@@ -1293,6 +1350,7 @@ class LocalLibrary:
                     for col, val in (
                         ("doi", doi),
                         ("pmid", pmid),
+                        ("pmcid", pmcid),
                         ("arxiv_id", arxiv_id),
                         ("journal", journal),
                         ("url", url),
@@ -1300,7 +1358,7 @@ class LocalLibrary:
                         ("year", year),
                         ("published", published),
                     ):
-                        if val and not str(cur[col] or "").strip():
+                        if val and not str(cur[col] if col in cur.keys() else "").strip():
                             updates[col] = val
                     if authors and (not cur["authors_json"] or cur["authors_json"] == "[]"):
                         updates["authors_json"] = json.dumps(authors, ensure_ascii=False)
@@ -1333,8 +1391,8 @@ class LocalLibrary:
             c.execute(
                 """INSERT INTO items(
                     item_key, paper_id, title, authors_json, year, published, journal,
-                    doi, pmid, arxiv_id, url, abstract, item_type, date_added, updated_at, source_origin, user_notes
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    doi, pmid, pmcid, arxiv_id, url, abstract, item_type, date_added, updated_at, source_origin, user_notes
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ik,
                     pid,
@@ -1345,6 +1403,7 @@ class LocalLibrary:
                     journal,
                     doi,
                     pmid,
+                    pmcid,
                     arxiv_id,
                     url,
                     abstract,
@@ -1406,6 +1465,8 @@ class LocalLibrary:
             allowed["doi"] = normalize_doi(raw_d)
         if "pmid" in fields:
             allowed["pmid"] = normalize_pmid(fields.get("pmid"))
+        if "pmcid" in fields:
+            allowed["pmcid"] = normalize_pmcid(fields.get("pmcid"))
         if "arxiv_id" in fields:
             allowed["arxiv_id"] = normalize_arxiv(fields.get("arxiv_id"))
 
@@ -1964,6 +2025,7 @@ class LocalLibrary:
                     pending += 1
                 else:
                     no_pdf += 1
+                pmcid_val = normalize_pmcid(r["pmcid"] if "pmcid" in r.keys() else "")
                 row = {
                     "key": ik,
                     "action_key": ik,
@@ -1977,6 +2039,8 @@ class LocalLibrary:
                     "journal": r["journal"] or "",
                     "doi": r["doi"] or "",
                     "pmid": r["pmid"] or "",
+                    "pmcid": pmcid_val,
+                    "pmc_url": pmc_article_url(pmcid_val),
                     "arxiv_id": r["arxiv_id"] or "",
                     "url": r["url"] or "",
                     "abstract": r["abstract"] or "",

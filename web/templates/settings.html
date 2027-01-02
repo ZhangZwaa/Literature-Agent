@@ -50,6 +50,13 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
 .toastBanner.toast-info{background:#1f2937}
 .toastBanner .toastClose{background:transparent;color:#fff;border:0;padding:0 4px;font-size:18px;line-height:1;cursor:pointer;opacity:.88}
 .toastBanner .toastClose:hover{opacity:1}
+.routingRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid #edf0f3}
+.routingRow:first-child{border-top:0}
+.routingLabel{font-size:13px;font-weight:600;color:#263238}
+.routingToggle{display:inline-flex;border:1px solid #cfd6dd;border-radius:999px;overflow:hidden;background:#edf1f5;flex:0 0 auto}
+.routingToggle button{border:0;border-radius:0;padding:5px 12px;font-size:12px;font-weight:600;background:transparent;color:#455a64;cursor:pointer}
+.routingToggle button.active{background:#1769e0;color:#fff}
+.routingToggle button.unavailable,.routingToggle button:disabled{opacity:.42;cursor:not-allowed;pointer-events:none;background:#e4e8ec;color:#69727b}
 @media (max-width:780px){.row,.modelGrid,.usageGrid{grid-template-columns:1fr}}
 </style>
 </head>
@@ -164,7 +171,7 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
         <h3>Online LLM</h3>
         <div class="field">
           <label for="plprovider">Provider</label>
-          <select id="plprovider">
+          <select id="plprovider" onchange="onOnlineFieldChanged()">
             <option value="gemini">Gemini</option>
             <option value="openai_compatible">OpenAI-compatible</option>
             <option value="ollama">Ollama</option>
@@ -173,7 +180,7 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
         <div class="field">
           <label for="plmodel">Model (clear to disable)</label>
           <div class="inline">
-            <input id="plmodel" placeholder="e.g. gemini-4-hydrogen" style="flex:1">
+            <input id="plmodel" placeholder="e.g. gemini-4-hydrogen" style="flex:1" oninput="onOnlineFieldChanged()">
             <button type="button" class="secondary smallbtn" onclick="clearOnlineModel()">Clear</button>
           </div>
         </div>
@@ -189,7 +196,7 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
           </div>
           <div class="field">
             <label for="plkeyenv">API key env var name</label>
-            <input id="plkeyenv" placeholder="GEMINI_API_KEY">
+            <input id="plkeyenv" placeholder="GEMINI_API_KEY" oninput="onOnlineFieldChanged()">
             <div class="muted">Store only the variable name here; put the secret in <code>.env</code>.</div>
           </div>
           <div class="field">
@@ -239,13 +246,25 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#37474f}
             <div class="muted">Forwarded to Ollama via <code>options.num_ctx</code> (recommended: 16384–32768 for full papers).</div>
           </div>
           <div class="field">
-            <label class="inline"><input id="llcompile" type="checkbox" checked> <span>Use Local LLM for Watch compile/preview</span></label>
+            <label for="llembedSelect">Embedding model (optional)</label>
+            <select id="llembedSelect" onchange="onLocalEmbedSelect()">
+              <option value="">Disabled (BM25 / local fallback)</option>
+            </select>
+            <input id="llembed" placeholder="e.g. bge-m3, qwen3-embedding, nomic-embed-text" style="margin-top:6px" oninput="syncLocalEmbedSelectFromInput()">
           </div>
           <div class="field">
             <label class="inline"><input id="llfallback" type="checkbox" checked> <span>Fallback to Online LLM on local failure</span></label>
           </div>
         </details>
       </div>
+    </div>
+
+    <div id="taskRoutingCard" class="modelBox" style="margin-top:12px">
+      <div class="inline">
+        <h3 style="margin:0;flex:1">Task Routing</h3>
+        <button type="button" class="secondary smallbtn" onclick="resetTaskRoutingDefault()">Reset hybrid default</button>
+      </div>
+      <div id="taskRoutingRows" style="margin-top:8px"></div>
     </div>
 
     <div class="inline" style="margin-top:12px">
@@ -513,13 +532,29 @@ async function openPromptFolder() {
 }
 
 /* ---------- Section 2: Unified Models & Usage ---------- */
+const DEFAULT_TASK_SPECS = [
+  { id: 'research_card', label: 'Research Card', default: 'online' },
+  { id: 'knowledge_ask', label: 'Knowledge Agent', default: 'online' },
+  { id: 'comparison', label: 'Paper Comparison', default: 'online' },
+  { id: 'roadmap', label: 'Research Roadmap & Gaps', default: 'online' },
+  { id: 'related_papers', label: 'Related Papers', default: 'local' },
+  { id: 'watch_planner', label: 'Watch Query Planner', default: 'local' },
+  { id: 'watch_screening', label: 'Watch Candidate Screening', default: 'local' },
+];
+let taskSpecs = DEFAULT_TASK_SPECS.slice();
+let savedTaskRouting = {};
+let onlineReachable = null;
+let localReachable = null;
+let localEndpointOk = null;
+
 function renderRoutingBadge(mode) {
   const el = document.getElementById('routingBadge');
   if (!el) return;
   const labels = {
     hybrid: ['Hybrid routing', 'badge ok'],
-    online_only: ['Online-only routing', 'badge ok'],
-    local_only: ['Local-only routing', 'badge ok'],
+    custom: ['Custom routing', 'badge ok'],
+    online_only: ['Online only', 'badge ok'],
+    local_only: ['Local only', 'badge ok'],
     unconfigured: ['No model configured', 'badge warn'],
   };
   const [text, cls] = labels[mode] || [mode || 'Unknown', 'badge'];
@@ -527,27 +562,102 @@ function renderRoutingBadge(mode) {
   el.className = cls;
 }
 
+function getSideAvailability() {
+  const onlineConfigured = !!plmodel.value.trim();
+  const localConfigured = !!llmodel.value.trim();
+  const onlineAvail = onlineConfigured && onlineReachable !== false;
+  const localAvail = localConfigured && localReachable !== false;
+  return { onlineAvail, localAvail };
+}
+
+function computeLiveRoutingMode(onlineAvail, localAvail) {
+  if (onlineAvail && localAvail) {
+    const allDefault = taskSpecs.every(t => (savedTaskRouting[t.id] || t.default) === t.default);
+    return allDefault ? 'hybrid' : 'custom';
+  }
+  if (onlineAvail) return 'online_only';
+  if (localAvail) return 'local_only';
+  return 'unconfigured';
+}
+
+function renderTaskRouting() {
+  const container = document.getElementById('taskRoutingRows');
+  if (!container) return;
+  const { onlineAvail, localAvail } = getSideAvailability();
+  container.innerHTML = taskSpecs.map(t => {
+    const pref = savedTaskRouting[t.id] === 'local' ? 'local' : (savedTaskRouting[t.id] === 'online' ? 'online' : t.default);
+    let eff = pref;
+    if (onlineAvail && !localAvail) eff = 'online';
+    else if (localAvail && !onlineAvail) eff = 'local';
+    const onCls = (eff === 'online' && onlineAvail ? 'active ' : '') + (!onlineAvail ? 'unavailable' : '');
+    const loCls = (eff === 'local' && localAvail ? 'active ' : '') + (!localAvail ? 'unavailable' : '');
+    return `<div class="routingRow"><span class="routingLabel">${esc(t.label)}</span><div class="routingToggle" role="group" aria-label="${esc(t.label)}"><button type="button" class="${onCls.trim()}" ${!onlineAvail ? 'disabled' : ''} onclick="setTaskRoute('${esc(t.id)}','online')">Online</button><button type="button" class="${loCls.trim()}" ${!localAvail ? 'disabled' : ''} onclick="setTaskRoute('${esc(t.id)}','local')">Local</button></div></div>`;
+  }).join('');
+  renderRoutingBadge(computeLiveRoutingMode(onlineAvail, localAvail));
+}
+
+function setTaskRoute(taskId, side) {
+  const { onlineAvail, localAvail } = getSideAvailability();
+  if (side === 'online' && !onlineAvail) return;
+  if (side === 'local' && !localAvail) return;
+  savedTaskRouting[taskId] = side;
+  renderTaskRouting();
+}
+
+function resetTaskRoutingDefault() {
+  taskSpecs.forEach(t => { savedTaskRouting[t.id] = t.default; });
+  renderTaskRouting();
+}
+
+function onOnlineFieldChanged() {
+  onlineReachable = plmodel.value.trim() ? null : false;
+  renderTaskRouting();
+}
+
 function clearOnlineModel() {
   plmodel.value = '';
+  onlineReachable = false;
   setStatus('plmsg', 'Cleared (click Save Models to apply).', 'muted');
+  renderTaskRouting();
 }
 
 function onLocalModelSelect() {
   llmodel.value = llmodelSelect.value || '';
+  localReachable = llmodel.value.trim() ? (localEndpointOk === false ? false : null) : false;
+  renderTaskRouting();
 }
 
 function syncLocalSelectFromInput() {
   const val = llmodel.value.trim();
   if (!val) {
     llmodelSelect.value = '';
+    localReachable = false;
+    renderTaskRouting();
     return;
   }
   const match = [...llmodelSelect.options].find(o => o.value === val);
   if (match) llmodelSelect.value = val;
+  localReachable = (localEndpointOk === false ? false : null);
+  renderTaskRouting();
+}
+
+function onLocalEmbedSelect() {
+  llembed.value = llembedSelect.value || '';
+}
+
+function syncLocalEmbedSelectFromInput() {
+  const val = llembed.value.trim();
+  if (!val) {
+    llembedSelect.value = '';
+    return;
+  }
+  const match = [...llembedSelect.options].find(o => o.value === val);
+  if (match) llembedSelect.value = val;
 }
 
 async function refreshLocalModels(silent = false) {
   const cur = llmodel.value.trim();
+  const curEmb = llembed.value.trim();
   if (!silent) setStatus('llmodelsMsg', 'Loading local models…', 'muted');
   try {
     const x = await api('/local-llm/models', {
@@ -563,6 +673,23 @@ async function refreshLocalModels(silent = false) {
     opts += models.map(n => `<option value="${esc(n)}" ${n === cur ? 'selected' : ''}>${esc(n)}</option>`).join('');
     llmodelSelect.innerHTML = opts;
     if (!cur) llmodelSelect.value = '';
+
+    let embOpts = '<option value="">Disabled (BM25 / local fallback)</option>';
+    if (curEmb && !models.includes(curEmb)) {
+      embOpts += `<option value="${esc(curEmb)}" selected>${esc(curEmb)} (saved)</option>`;
+    }
+    embOpts += models.map(n => `<option value="${esc(n)}" ${n === curEmb ? 'selected' : ''}>${esc(n)}</option>`).join('');
+    llembedSelect.innerHTML = embOpts;
+    if (!curEmb) llembedSelect.value = '';
+
+    localEndpointOk = !!x.ok;
+    if (!x.ok) {
+      localReachable = false;
+    } else if (cur) {
+      localReachable = true;
+    }
+    renderTaskRouting();
+
     if (x.ok && models.length) {
       setStatus('llmodelsMsg', `${models.length} model(s) available`, 'muted');
     } else if (x.ok) {
@@ -573,6 +700,9 @@ async function refreshLocalModels(silent = false) {
       setStatus('llmodelsMsg', 'Click Refresh after starting Ollama.', 'muted');
     }
   } catch (e) {
+    localEndpointOk = false;
+    localReachable = false;
+    renderTaskRouting();
     if (!silent) setStatus('llmodelsMsg', 'Model list unavailable: ' + e.message, 'errText');
   }
 }
@@ -591,7 +721,7 @@ async function loadModels() {
     llprovider.value = l.provider || 'ollama';
     llendpoint.value = l.endpoint || 'http://127.0.0.1:11434';
     llmodel.value = l.enabled ? (l.model || '') : '';
-    llcompile.checked = l.use_for_watch_compile !== false;
+    llembed.value = l.embedding_model || '';
     llfallback.checked = l.fallback_to_primary !== false;
     lltimeout.value = l.timeout_seconds || 45;
     llnumctx.value = l.num_ctx || 16384;
@@ -601,11 +731,21 @@ async function loadModels() {
     } else {
       llmodelSelect.innerHTML = '<option value="">Disabled / Not selected</option>';
     }
+    if (llembed.value) {
+      llembedSelect.innerHTML = `<option value="">Disabled (BM25 / local fallback)</option><option value="${esc(llembed.value)}" selected>${esc(llembed.value)}</option>`;
+    } else {
+      llembedSelect.innerHTML = '<option value="">Disabled (BM25 / local fallback)</option>';
+    }
 
-    renderRoutingBadge(x.routing_mode);
+    taskSpecs = Array.isArray(x.task_specs) && x.task_specs.length ? x.task_specs : DEFAULT_TASK_SPECS.slice();
+    savedTaskRouting = Object.assign({}, x.task_routing || {});
     const os = x.online_status || {};
-    setStatus('plmsg', os.ok ? 'Configured' : (os.disabled ? 'Disabled' : (os.error || 'Needs attention')), os.ok ? 'okText' : 'muted');
     const ls = x.local_status || {};
+    onlineReachable = !!os.ok;
+    localReachable = !!ls.ok;
+    renderTaskRouting();
+
+    setStatus('plmsg', os.ok ? 'Configured' : (os.disabled ? 'Disabled' : (os.error || 'Needs attention')), os.ok ? 'okText' : 'muted');
     setStatus('llmsg', ls.ok ? 'Connected' : (!l.enabled || !l.model ? 'Disabled' : (ls.error || 'Not connected')), ls.ok ? 'okText' : 'muted');
 
     refreshLocalModels(true);
@@ -640,21 +780,25 @@ async function saveModels() {
           provider: llprovider.value,
           endpoint: llendpoint.value.trim(),
           model: localModel,
-          use_for_watch_compile: llcompile.checked,
+          embedding_model: llembed.value.trim(),
           fallback_to_primary: llfallback.checked,
           timeout_seconds: Number(lltimeout.value) || 45,
           num_ctx: Number(llnumctx.value) || 16384,
         },
+        task_routing: savedTaskRouting,
       }),
     });
     if (x.local && x.local.num_ctx) llnumctx.value = x.local.num_ctx;
-    renderRoutingBadge(x.routing_mode);
+    if (x.task_routing) savedTaskRouting = Object.assign({}, x.task_routing);
+    const os = x.online_status || {};
+    const ls = x.local_status || {};
+    onlineReachable = !!os.ok;
+    localReachable = !!ls.ok;
+    renderTaskRouting();
     const msg = x.message || 'Models saved.';
     setStatus('modelsMsg', msg, 'okText');
     showToast(msg, 'ok');
-    const os = x.online_status || {};
     setStatus('plmsg', os.ok ? 'Configured' : (os.disabled ? 'Disabled' : (os.error || 'Needs attention')), os.ok ? 'okText' : 'muted');
-    const ls = x.local_status || {};
     setStatus('llmsg', ls.ok ? 'Connected' : (!localModel ? 'Disabled' : (ls.error || 'Not connected')), ls.ok ? 'okText' : 'muted');
   } catch (e) {
     setStatus('modelsMsg', e.message, 'errText');
@@ -666,10 +810,14 @@ async function testPrimaryLLM() {
   setStatus('plmsg', 'Testing…', 'muted');
   try {
     const x = await api('/llm/test', { method: 'POST' });
+    onlineReachable = !!x.ok;
+    renderTaskRouting();
     const msg = x.ok ? `Connected · ${x.model || x.provider}` : (x.error || 'Unavailable');
     setStatus('plmsg', msg, x.ok ? 'okText' : 'errText');
     showToast(`Online LLM: ${msg}`, x.ok ? 'ok' : 'err');
   } catch (e) {
+    onlineReachable = false;
+    renderTaskRouting();
     setStatus('plmsg', 'Failed: ' + e.message, 'errText');
     showToast('Online LLM test failed: ' + e.message, 'err');
   }
@@ -679,10 +827,14 @@ async function testLocalLLM() {
   setStatus('llmsg', 'Testing…', 'muted');
   try {
     const x = await api('/local-llm/test', { method: 'POST' });
+    localReachable = !!x.ok;
+    renderTaskRouting();
     const msg = x.ok ? `Connected · ${x.model || 'local model'}` : (x.error || 'Unavailable');
     setStatus('llmsg', msg, x.ok ? 'okText' : 'errText');
     showToast(`Local LLM: ${msg}`, x.ok ? 'ok' : 'err');
   } catch (e) {
+    localReachable = false;
+    renderTaskRouting();
     setStatus('llmsg', 'Failed: ' + e.message, 'errText');
     showToast('Local LLM test failed: ' + e.message, 'err');
   }

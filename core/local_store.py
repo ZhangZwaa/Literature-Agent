@@ -60,6 +60,7 @@ def _init_schema(c):
         journal TEXT NOT NULL DEFAULT '',
         doi TEXT NOT NULL DEFAULT '',
         pmid TEXT NOT NULL DEFAULT '',
+        pmcid TEXT NOT NULL DEFAULT '',
         arxiv_id TEXT NOT NULL DEFAULT '',
         url TEXT NOT NULL DEFAULT '',
         abstract TEXT NOT NULL DEFAULT '',
@@ -113,6 +114,10 @@ def _init_schema(c):
     CREATE INDEX IF NOT EXISTS idx_tags_tag ON item_tags(tag);
     CREATE INDEX IF NOT EXISTS idx_att_item ON attachments(item_key);
     ''')
+    cols = {r['name'] for r in c.execute("PRAGMA table_info(items)").fetchall()}
+    if 'pmcid' not in cols:
+        c.execute("ALTER TABLE items ADD COLUMN pmcid TEXT NOT NULL DEFAULT ''")
+    c.execute('CREATE INDEX IF NOT EXISTS idx_items_pmcid ON items(pmcid)')
 
 
 class _ClosingConnection(sqlite3.Connection):

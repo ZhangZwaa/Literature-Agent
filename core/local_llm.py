@@ -1,7 +1,7 @@
 from pathlib import Path
-import json, urllib.request, urllib.parse
+import json, math, urllib.error, urllib.request, urllib.parse
 
-DEFAULT={"enabled":False,"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"","use_for_watch_compile":True,"fallback_to_primary":True,"timeout_seconds":45,"num_ctx":16384}
+DEFAULT={"enabled":False,"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"","embedding_model":"","use_for_watch_compile":True,"fallback_to_primary":True,"timeout_seconds":45,"num_ctx":16384}
 ALLOWED_SOURCES={"pubmed","europe_pmc","arxiv","biorxiv","medrxiv"}
 ALLOWED_FREQ={"daily","weekly","biweekly","monthly"}
 
@@ -12,6 +12,13 @@ def _clamp_num_ctx(val):
         n=16384
     return max(2048,min(131072,n))
 
+def _l2_normalize(vec):
+    vals=[float(v) for v in (vec or [])]
+    norm=math.sqrt(sum(v*v for v in vals))
+    if norm<=0.0:
+        return vals
+    return [v/norm for v in vals]
+
 class LocalLLM:
     def __init__(self,path): self.path=Path(path); self.config=self._read()
     def _read(self):
@@ -19,13 +26,14 @@ class LocalLLM:
         try:
             if self.path.exists(): x.update(json.loads(self.path.read_text(encoding="utf-8")))
         except Exception: pass
+        x['embedding_model']=str(x.get('embedding_model') or '').strip()
         x['num_ctx']=_clamp_num_ctx(x.get('num_ctx'))
         return x
     def public_config(self): return dict(self.config)
     def save_config(self,data):
         x=dict(self.config); x.update({k:data[k] for k in DEFAULT if k in data})
         if x['provider'] not in ('ollama','openai_compatible'): raise ValueError('provider must be ollama or openai_compatible')
-        x['endpoint']=str(x.get('endpoint') or '').rstrip('/'); x['model']=str(x.get('model') or '').strip(); x['timeout_seconds']=max(5,min(180,int(x.get('timeout_seconds') or 45)))
+        x['endpoint']=str(x.get('endpoint') or '').rstrip('/'); x['model']=str(x.get('model') or '').strip(); x['embedding_model']=str(x.get('embedding_model') or '').strip(); x['timeout_seconds']=max(5,min(180,int(x.get('timeout_seconds') or 45)))
         x['num_ctx']=_clamp_num_ctx(x.get('num_ctx'))
         if not x['model']:
             x['enabled']=False
@@ -90,6 +98,35 @@ class LocalLLM:
             num_ctx=_clamp_num_ctx(self.config.get('num_ctx'))
             x=self._request('/api/generate',{'model':model,'prompt':prompt,'stream':False,'format':'json','options':{'temperature':0,'num_ctx':num_ctx}}); return str(x.get('response') or '').strip()
         x=self._request('/v1/chat/completions',{'model':model,'temperature':0,'response_format':{'type':'json_object'},'messages':[{'role':'user','content':prompt}]}); return str(x['choices'][0]['message']['content']).strip()
+    def embed_text(self,text,model=None,timeout=None):
+        emb_model=str(model or self.config.get('embedding_model') or '').strip()
+        if not emb_model:
+            raise ValueError('Local embedding model is not configured')
+        payload_text=str(text or '')[:12000]
+        if self.config['provider']=='ollama':
+            try:
+                data=self._request('/api/embed',{'model':emb_model,'input':payload_text},timeout=timeout or 30)
+                embs=data.get('embeddings')
+                if isinstance(embs,list) and embs and isinstance(embs[0],list) and embs[0]:
+                    return _l2_normalize(embs[0])
+                emb=data.get('embedding')
+                if isinstance(emb,list) and emb:
+                    return _l2_normalize(emb)
+            except Exception:
+                pass
+            data=self._request('/api/embeddings',{'model':emb_model,'prompt':payload_text},timeout=timeout or 30)
+            emb=data.get('embedding')
+            if not (isinstance(emb,list) and emb):
+                raise RuntimeError('Ollama returned an empty embedding vector')
+            return _l2_normalize(emb)
+        ep=str(self.config.get('endpoint') or '').rstrip('/')
+        path='/embeddings' if ep.endswith('/v1') else '/v1/embeddings'
+        data=self._request(path,{'model':emb_model,'input':payload_text},timeout=timeout or 30)
+        rows=data.get('data') or []
+        emb=rows[0].get('embedding') if rows and isinstance(rows[0],dict) else None
+        if not (isinstance(emb,list) and emb):
+            raise RuntimeError('Embedding endpoint returned an empty vector')
+        return _l2_normalize(emb)
 
 def validate_watch_proposal(p,current,profile):
     if not isinstance(p,dict): raise ValueError('proposal must be a JSON object')
