@@ -35,13 +35,15 @@ def _public_job(job):
 class TaskQueueManager:
     """Single-worker FIFO/reorderable task queue protecting the active running job."""
 
-    def __init__(self, name="literature-agent-queue", recent_limit=10, auto_start=True):
+    def __init__(self, name="literature-agent-queue", recent_limit=25, auto_start=True):
         self.name = str(name or "task-queue")
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._running = None
+        self._active_tracked = {}  # job_id -> job_dict for synchronous tracked requests
         self._queued = []  # list of (job_dict, callable_fn, dedupe_key)
-        self._recent = deque(maxlen=max(1, int(recent_limit or 10)))
+        self._recent_limit = max(1, int(recent_limit or 25))
+        self._recent = deque(maxlen=self._recent_limit)
         self._worker_thread = None
         self._started = False
         if auto_start:
@@ -117,34 +119,112 @@ class TaskQueueManager:
                 "already_queued": False,
             }
 
+    def track_job(self, kind, label, fn, item_key=None, meta=None, result_summary=None):
+        """Run a synchronous callable while surfacing it in RUNNING and RECENT with strict try/finally cleanup."""
+        if not callable(fn):
+            raise ValueError("Task callable fn is required")
+        job_id = "job_" + uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "kind": str(kind or "task"),
+            "label": str(label or kind or "Task"),
+            "item_key": str(item_key) if item_key else None,
+            "force": False,
+            "status": "running",
+            "stage": "starting",
+            "stage_message": "Starting...",
+            "created_at": _now_iso(),
+            "started_at": _now_iso(),
+            "finished_at": "",
+            "result": "",
+            "error": "",
+            "meta": dict(meta or {}),
+            "_tracked": True,
+        }
+        with self._cond:
+            self._active_tracked[job_id] = job
+            self._cond.notify_all()
+
+        def progress(stage, message):
+            self.update_running_progress(job_id, stage, message)
+
+        err_text = ""
+        res_text = ""
+        try:
+            out = fn(progress)
+            if callable(result_summary):
+                res_text = str(result_summary(out) or "Done")[:240]
+            elif isinstance(out, dict):
+                res_text = str(out.get("message") or out.get("title") or out.get("label") or "Done")[:240]
+            elif isinstance(out, str):
+                res_text = (out.strip() or "Done")[:240]
+            else:
+                res_text = "Done"
+            return out
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            with self._cond:
+                job["finished_at"] = _now_iso()
+                if err_text:
+                    job["status"] = "failed"
+                    job["stage"] = "error"
+                    job["stage_message"] = err_text
+                    job["error"] = err_text
+                else:
+                    job["status"] = "done"
+                    job["stage"] = "done"
+                    job["stage_message"] = res_text or "Done"
+                    job["result"] = res_text or "Done"
+                self._active_tracked.pop(job_id, None)
+                self._recent.append(job)
+                self._cond.notify_all()
+
     def update_running_progress(self, job_id, stage, message):
         with self._lock:
-            if self._running is None or self._running["id"] != job_id:
-                return False
-            self._running["stage"] = str(stage or "")
-            self._running["stage_message"] = str(message or "")
-            return True
+            if self._running is not None and self._running["id"] == job_id:
+                self._running["stage"] = str(stage or "")
+                self._running["stage_message"] = str(message or "")
+                return True
+            tracked = self._active_tracked.get(job_id)
+            if tracked is not None:
+                tracked["stage"] = str(stage or "")
+                tracked["stage_message"] = str(message or "")
+                return True
+            return False
 
     def snapshot(self):
         with self._lock:
-            running = _public_job(self._running)
+            running_list = []
+            if self._running is not None:
+                running_list.append(_public_job(self._running))
+            for tj in self._active_tracked.values():
+                running_list.append(_public_job(tj))
+            running = running_list[0] if running_list else None
             queued = [_public_job(j) for j, _fn, _dk in self._queued]
             recent = [_public_job(j) for j in reversed(self._recent)]
             return {
                 "running": running,
+                "running_jobs": running_list,
                 "queued": queued,
                 "recent": recent,
                 "queued_count": len(queued),
-                "active_count": (1 if running else 0) + len(queued),
+                "active_count": len(running_list) + len(queued),
+                "recent_limit": self._recent_limit,
             }
 
     def summary(self):
         with self._lock:
             r = self._running
+            if r is None and self._active_tracked:
+                r = list(self._active_tracked.values())[-1]
+            running_count = (1 if self._running is not None else 0) + len(self._active_tracked)
             last = self._recent[-1] if self._recent else None
             return {
-                "active_count": (1 if r is not None else 0) + len(self._queued),
+                "active_count": running_count + len(self._queued),
                 "queued_count": len(self._queued),
+                "recent_limit": self._recent_limit,
                 "running_id": r["id"] if r else "",
                 "running_kind": r["kind"] if r else "",
                 "running_label": r["label"] if r else "",
@@ -163,10 +243,12 @@ class TaskQueueManager:
 
     def reorder(self, job_id=None, direction=None, ordered_ids=None):
         with self._cond:
-            running_id = self._running["id"] if self._running is not None else None
+            running_ids = set(self._active_tracked.keys())
+            if self._running is not None:
+                running_ids.add(self._running["id"])
             if ordered_ids is not None:
                 ids = [str(x).strip() for x in ordered_ids if str(x).strip()]
-                if running_id and running_id in ids:
+                if running_ids.intersection(ids):
                     return False, "Cannot reorder the currently running job"
                 by_id = {j["id"]: (j, fn, dk) for j, fn, dk in self._queued}
                 new_q = []
@@ -184,7 +266,7 @@ class TaskQueueManager:
             jid = str(job_id or "").strip()
             if not jid:
                 return False, "job_id or ordered_ids is required"
-            if running_id and jid == running_id:
+            if jid in running_ids:
                 return False, "Cannot reorder the currently running job"
             idx = next((i for i, (j, _fn, _dk) in enumerate(self._queued) if j["id"] == jid), -1)
             if idx < 0:
@@ -210,7 +292,7 @@ class TaskQueueManager:
         if not jid:
             return False, "job_id is required"
         with self._cond:
-            if self._running is not None and self._running["id"] == jid:
+            if (self._running is not None and self._running["id"] == jid) or (jid in self._active_tracked):
                 return False, "Cannot cancel the currently running job"
             idx = next((i for i, (j, _fn, _dk) in enumerate(self._queued) if j["id"] == jid), -1)
             if idx < 0:
@@ -229,7 +311,7 @@ class TaskQueueManager:
         import time
         deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
         with self._cond:
-            while self._running is not None or self._queued:
+            while self._running is not None or self._active_tracked or self._queued:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False

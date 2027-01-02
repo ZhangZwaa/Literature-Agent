@@ -333,7 +333,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
             rrf = (1.0 / (rrf_k + lr) if lr is not None else 0.0) + (1.0 / (rrf_k + vr) if vr is not None else 0.0)
             vsim = max(0.0, float(vec_map.get(ik, 0.0)))
             combined.append((rrf, coverage, vsim, raw_score, lr is not None and raw_score > 0, row, abstract))
-        # Use RRF strictly for ordering; gate and score using real cosine and lexical signals.
+        # Use RRF for candidate recall; filter by threshold and sort strictly by final relevance desc.
         combined.sort(key=lambda x: (x[0], x[2], x[3]), reverse=True)
         out = []
         zero_lex_floor = max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
@@ -362,8 +362,8 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
                 'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
                 'vector_similarity': round(vsim, 4),
             })
-            if len(out) >= max(1, int(limit)):
-                break
+        out.sort(key=lambda r: (float(r.get('relevance') or 0.0), float(r.get('vector_similarity') or 0.0)), reverse=True)
+        out = out[: max(1, int(limit))]
         return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf'}
 
     # Pure BM25 fallback (no local embedding backend configured or available).
@@ -384,9 +384,33 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
             'evidence': ev, 'has_pdf': bool(row.get('has_pdf')),
             'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
         })
-        if len(out) >= max(1, int(limit)):
-            break
+    out.sort(key=lambda r: float(r.get('relevance') or 0.0), reverse=True)
+    out = out[: max(1, int(limit))]
     return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'bm25'}
+
+
+FIND_PAPERS_MIN_RELEVANCE = 80.0
+
+
+def find_papers(cache, question, limit=8, collection_key=None, include_subcollections=True, prefilter_limit=40, threshold=FIND_PAPERS_MIN_RELEVANCE, vector_scores=None):
+    """Find Papers endpoint helper enforcing the >= 80.0 relevance floor and strict descending order."""
+    eff_threshold = max(FIND_PAPERS_MIN_RELEVANCE, float(threshold)) if threshold is not None else FIND_PAPERS_MIN_RELEVANCE
+    rows, stats = retrieve(
+        cache,
+        question,
+        limit=limit,
+        collection_key=collection_key,
+        include_subcollections=include_subcollections,
+        prefilter_limit=prefilter_limit,
+        threshold=eff_threshold,
+        vector_scores=vector_scores,
+    )
+    rows = [r for r in rows if float(r.get('relevance') or 0.0) >= FIND_PAPERS_MIN_RELEVANCE]
+    rows.sort(key=lambda r: (float(r.get('relevance') or 0.0), float(r.get('vector_similarity') or 0.0)), reverse=True)
+    stats = dict(stats or {})
+    stats['eligible'] = len(rows)
+    stats['min_relevance'] = FIND_PAPERS_MIN_RELEVANCE
+    return rows, stats
 
 
 def build_prompt(question, rows, language='english', history=None):

@@ -52,7 +52,11 @@ function _unwrapMathDelimiters(str){
   let s=String(str||'');
   s=s.replace(/\$\$([\s\S]*?)\$\$/g,'$1');
   s=s.replace(/\\\((.*?)\\\)/g,'$1').replace(/\\\[(.*?)\\\]/g,'$1');
-  s=s.replace(/\$(?!\s)(?!\d+(?:\.\d+)?\s)([^$\n]+?)(?<!\s)\$/g,'$1');
+  s=s.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?![0-9])/g,(m,expr,offset,whole)=>{
+    const after=whole[offset+m.length]||'';
+    if(_isLikelyCurrency(expr,after))return m;
+    return expr;
+  });
   return s;
 }
 function normalizeMathText(value){
@@ -71,9 +75,12 @@ function normalizeMathText(value){
 function _isLikelyCurrency(expr, afterChar){
   const t=String(expr||'').trim();
   if(!t)return true;
-  if(/^\d+(?:[.,]\d+)?(?:\s*(?:to|and|-|–|per|\/|k|m|b|million|billion|thousand|usd|eur|gbp|cny))?$/i.test(t))return true;
-  if(/^\d+(?:[.,]\d+)?\s+[A-Za-z]{2,}/.test(t)&&!/[\\^_=<>+\-*\/]/.test(t))return true;
-  if(/^[A-Za-z]/.test(afterChar||'')&&/^\d/.test(t))return true;
+  // Paired pure numbers like $60$, $650,000$, $0.9$, $4096$-D are NOT currency ranges.
+  if(/^\d+(?:[.,]\d+)?$/.test(t))return false;
+  // Ranges or prose between two currency amounts: "$100 to $200", "$100-$200", "$50 million and $100 million".
+  if(/^\d+(?:[.,]\d+)?(?:\s*(?:k|m|b|million|billion|thousand|usd|eur|gbp|cny))?\s*(?:to|and|or|vs\.?|versus|per|[-–—])\s*$/i.test(t))return true;
+  if(/^\d+(?:[.,]\d+)?\s+(?:usd|eur|gbp|cny|million|billion|thousand)\b/i.test(t)&&!/[\\^_=<>]/.test(t))return true;
+  if(/^\d+(?:[.,]\d+)?\s+[A-Za-z]{2,}/.test(t)&&!/[\\^_=<>+\-*\/]/.test(t)&&/^\d/.test(String(afterChar||'')))return true;
   return false;
 }
 function _wrapLegacyMathTokens(s){
@@ -115,7 +122,7 @@ function mathEsc(value){
     s=s.replace(/\$\$([\s\S]+?)\$\$/g,(m,expr)=>renderTex(expr,true)||m);
     s=s.replace(/\\\[([\s\S]+?)\\\]/g,(m,expr)=>renderTex(expr,true)||m);
     s=s.replace(/\\\((.+?)\\\)/g,(m,expr)=>renderTex(expr,false)||m);
-    s=s.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?![A-Za-z0-9])/g,(m,expr,offset,whole)=>{
+    s=s.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?![0-9])/g,(m,expr,offset,whole)=>{
       const after=whole[offset+m.length]||'';
       if(_isLikelyCurrency(expr,after))return m;
       return renderTex(expr,false)||m;
@@ -302,14 +309,19 @@ async function refreshStatus(){
         _lastSeenQueueJobId=lj;
         _handledJobIds.add(lj);
         const st=String(qs.last_job_status||'');
-        if(st==='failed'){
-          showToast('Job failed: '+(qs.last_job_error||qs.last_job_label||'Error'),'err');
-        }else if(st==='done'){
-          showToast(qs.last_job_result||qs.last_job_label||'Background job finished','ok');
+        const jk=String(qs.last_job_kind||'');
+        if(jk!=='comparison'&&jk!=='roadmap'){
+          if(st==='failed'){
+            showToast('Job failed: '+(qs.last_job_error||qs.last_job_label||'Error'),'err');
+          }else if(st==='done'){
+            showToast(qs.last_job_result||qs.last_job_label||'Background job finished','ok');
+          }
         }
-        if(typeof refreshCounts==='function')refreshCounts();
-        if(typeof refreshTrees==='function')refreshTrees();
-        if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();
+        if(jk!=='comparison'&&jk!=='roadmap'){
+          if(typeof refreshCounts==='function')refreshCounts();
+          if(typeof refreshTrees==='function')refreshTrees();
+          if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();
+        }
         if(qs.last_job_kind==='accept_enrichment'&&typeof loadCandidates==='function')loadCandidates();
         if(selectedKey&&qs.last_job_item_key&&qs.last_job_item_key===selectedKey&&typeof selectItem==='function')selectItem(selectedKey);
       }

@@ -1519,7 +1519,7 @@ def run():
             # 36. Research Card prompt bold/$...$/USD guidance + offline KaTeX assets + Node KaTeX rendering checks.
             la_src = (ROOT / "literature_agent.py").read_text(encoding="utf-8")
             assert "selectively bold (**...**) 2-4 key phrases" in la_src
-            assert "standard $...$ LaTeX delimiters" in la_src
+            assert "Reserve $...$ LaTeX delimiters strictly" in la_src
             assert "write currency as USD instead of $" in la_src
 
             katex_dir = ROOT / "web" / "static" / "vendor" / "katex"
@@ -1543,6 +1543,166 @@ def run():
             )
             nk_res = subprocess.run(["node", "-e", node_katex_script], capture_output=True, text=True)
             assert nk_res.returncode == 0, f"node KaTeX test failed: {nk_res.stderr}"
+
+            # 37. v2.4.2 Roadmap rename + version deletion (including deleting last version removes parent).
+            from core.roadmap_service import build_roadmap_prompt, rename_roadmap, delete_roadmap_version, save_roadmap_version, get_roadmap, delete_roadmap
+            test_rid = "rm_v242_test"
+            save_roadmap_version(test_rid, "", "Initial Title", ["K1", "K2", "K3"], {"result": {"title": "Initial Title"}, "sources": []})
+            save_roadmap_version(test_rid, "", "Initial Title", ["K1", "K2", "K3"], {"result": {"title": "Initial Title"}, "sources": []})
+            renamed = rename_roadmap(test_rid, "Custom Evolution Map")
+            assert renamed and renamed["title"] == "Custom Evolution Map"
+            assert renamed["versions"][-1]["result"]["title"] == "Custom Evolution Map"
+            vdel1 = delete_roadmap_version(test_rid, 1)
+            assert vdel1 == {"deleted_roadmap": False, "remaining_versions": 1}
+            vdel2 = delete_roadmap_version(test_rid, 1)
+            assert vdel2 == {"deleted_roadmap": True, "remaining_versions": 0}
+            assert get_roadmap(test_rid) is None
+
+            # 38. v2.4.2 Topology-aware Roadmap: cohesion hint, outliers, single track, 0-edge & chronological drop, edge pill SVG.
+            from core.embeddings import compute_pairwise_cohesion
+            from core.local_store import conn as db_conn
+            with db_conn() as c:
+                for pk, vec in (
+                    ("COH_1", [1.0, 0.0, 0.0, 0.0]),
+                    ("COH_2", [0.95, 0.05, 0.0, 0.0]),
+                    ("COH_3", [0.90, 0.10, 0.0, 0.0]),
+                    ("COH_OUT", [0.0, 0.0, 0.0, 1.0]),
+                ):
+                    c.execute(
+                        "INSERT INTO papers(item_key,doi,title,abstract,record_text,analyzed_at,analysis_version,embedding_model,embedding_json) "
+                        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(item_key) DO UPDATE SET embedding_model=excluded.embedding_model, embedding_json=excluded.embedding_json",
+                        (pk, "", pk, "", pk, "", "2.4.2-local", "ollama:bge-m3:latest", json.dumps(vec)),
+                    )
+            coh = compute_pairwise_cohesion(["COH_1", "COH_2", "COH_3", "COH_OUT"])
+            assert coh["available"] and "COH_OUT" in coh["low_overlap_keys"], f"Unexpected cohesion: {coh}"
+
+            rm4 = [
+                {"index": 1, "key": "COH_1", "title": "Deep Residual Learning", "year": "2015", "doi": "", "pmid": "", "arxiv_id": "", "authors": [], "has_pdf": True, "evidence_level": "research_card", "quick_meta": "", "keywords": "", "problem": "Degradation", "approach": "Skip connections for very deep nets", "results": "3.57% error", "limitations": "Fixed depth", "abstract": ""},
+                {"index": 2, "key": "COH_2", "title": "Dense Convolutional Networks", "year": "2017", "doi": "", "pmid": "", "arxiv_id": "", "authors": [], "has_pdf": True, "evidence_level": "research_card", "quick_meta": "", "keywords": "", "problem": "Gradient flow", "approach": "All-to-all layer feature concatenation", "results": "Better efficiency", "limitations": "Memory growth", "abstract": ""},
+                {"index": 3, "key": "COH_3", "title": "Vision Transformer", "year": "2020", "doi": "", "pmid": "", "arxiv_id": "", "authors": [], "has_pdf": True, "evidence_level": "research_card", "quick_meta": "", "keywords": "", "problem": "Inductive bias", "approach": "Pure self-attention over image patches", "results": "High accuracy", "limitations": "Data hungry", "abstract": ""},
+                {"index": 4, "key": "COH_OUT", "title": "Pump Fault Diagnosis", "year": "2024", "doi": "", "pmid": "", "arxiv_id": "", "authors": [], "has_pdf": True, "evidence_level": "research_card", "quick_meta": "", "keywords": "", "problem": "Vibration", "approach": "Wavelet fault classifier", "results": "98%", "limitations": "Single pump", "abstract": ""},
+            ]
+            rm_prompt = build_roadmap_prompt(rm4, scope_label="Backbones", cohesion_hint=coh)
+            assert "EMBEDDING COHESION HINT" in rm_prompt and "COH_OUT" in rm_prompt
+            assert "0-5" in rm_prompt and "1 SINGLE track" in rm_prompt
+
+            parsed_topo = parse_and_validate_roadmap(
+                json.dumps({
+                    "title": "Backbone Evolution",
+                    "summary": "Core CNN to ViT progression.",
+                    "cohesion": "mixed",
+                    "cohesion_note": "One unrelated industrial paper isolated.",
+                    "outliers": [{"paper_index": 4, "key": "COH_OUT", "reason": "Unrelated industrial fault diagnosis"}],
+                    "tracks": [{"id": "t_main", "name": "Backbones"}],
+                    "nodes": [
+                        {"paper_index": 1, "key": "COH_1", "track_id": "t_main", "role": "foundational", "short_label": "ResNet", "methodological_leap": "Identity skip connections enable ultra-deep training"},
+                        {"paper_index": 2, "key": "COH_2", "track_id": "t_main", "role": "method", "short_label": "DenseNet", "methodological_leap": "Dense feature reuse cuts parameter count"},
+                        {"paper_index": 3, "key": "COH_3", "track_id": "t_main", "role": "method", "short_label": "ViT", "methodological_leap": "Patch self-attention replaces convolutions"},
+                    ],
+                    "links": [
+                        {"from_key": "COH_1", "to_key": "COH_2", "relation": "extends", "leap": "Feature reuse"},
+                        {"from_key": "COH_2", "to_key": "COH_3", "relation": "chronological", "leap": "Should be dropped"},
+                    ],
+                    "research_gaps": [],
+                }),
+                rm4,
+            )
+            assert len(parsed_topo["tracks"]) == 1
+            assert [o["key"] for o in parsed_topo["outliers"]] == ["COH_OUT"]
+            assert [n["key"] for n in parsed_topo["nodes"]] == ["COH_1", "COH_2", "COH_3"]
+            assert len(parsed_topo["links"]) == 1 and parsed_topo["links"][0]["relation"] == "extends"
+            assert parsed_topo["research_gaps"] == []
+            svg_topo = roadmap_to_svg(parsed_topo, rm4)
+            ET.fromstring(svg_topo)
+            assert "COH_OUT" not in svg_topo and "rmEdgePill" in svg_topo and "extends" in svg_topo
+            md_topo = roadmap_to_markdown(parsed_topo, rm4)
+            assert "## Outliers / Weakly Related" in md_topo and "Pump Fault Diagnosis" in md_topo and "Cohesion (mixed)" in md_topo
+
+            # Fallback roadmap must emit zero auto-chained links.
+            fb_rm = parse_and_validate_roadmap("not json", rm4)
+            assert fb_rm["links"] == []
+
+            # 39. v2.4.2 OpenAlex AlexNet 2012/2017 edition dedup + local-library normalized-title exclusion.
+            assert oa_mod.normalize_milestone_title("ImageNet Classification with Deep Convolutional Neural Networks (Communications of the ACM)") == oa_mod.normalize_milestone_title("ImageNet classification with deep convolutional neural networks.")
+            deduped_cached = oa_mod.deduplicate_milestones(
+                [
+                    {"external_id": "W1", "title": "ImageNet Classification with Deep Convolutional Neural Networks", "year": "2012", "cited_by_count": 120000, "doi": "10.1/a1", "overlap_count": 4},
+                    {"external_id": "W2", "title": "ImageNet classification with deep convolutional neural networks (reprint)", "year": "2017", "cited_by_count": 45000, "doi": "10.1/a2", "overlap_count": 3},
+                    {"external_id": "W3", "title": "Deep Residual Learning for Image Recognition", "year": "2016", "cited_by_count": 180000, "doi": "10.1/other-doi", "overlap_count": 5},
+                ],
+                library_dois=set(),
+                library_titles={"Deep Residual Learning for Image Recognition."},
+                seed_count=6,
+            )
+            assert len(deduped_cached) == 1
+            assert deduped_cached[0]["cited_by_count"] == 120000 and deduped_cached[0]["seed_count"] == 6
+            assert abs(deduped_cached[0]["co_citation_ratio"] - round(4 / 6, 3)) < 1e-6
+
+            # 40. v2.4.2 Find Papers strict >= 80.0 cutoff and strict descending final relevance sort.
+            from core.knowledge_service import find_papers as k_find_papers
+            fp_cache = {
+                "tree": [],
+                "items": {
+                    "FP_A": {"key": "FP_A", "title": "Data Curation Pipeline", "abstract": "data curation quality filtering"},
+                    "FP_B": {"key": "FP_B", "title": "Alpha Curation Benchmark", "abstract": "data curation benchmark dataset"},
+                    "FP_C": {"key": "FP_C", "title": "Low Signal Study", "abstract": "unrelated physics topic"},
+                },
+            }
+            fp_vecs = {"FP_A": 0.88, "FP_B": 0.94, "FP_C": 0.62}
+            fp_rows, fp_stats = k_find_papers(fp_cache, "data curation", limit=10, threshold=28, vector_scores=fp_vecs)
+            assert fp_stats["min_relevance"] == 80.0
+            assert all(r["relevance"] >= 80.0 for r in fp_rows), f"Below-80 item leaked: {fp_rows}"
+            scores_list = [r["relevance"] for r in fp_rows]
+            assert scores_list == sorted(scores_list, reverse=True), f"Unsorted scores: {scores_list}"
+
+            # 41. v2.4.2 TaskQueueManager default 25-item recent cap + exception-safe track_job().
+            tq242 = TaskQueueManager(name="test-q-242", auto_start=False)
+            assert tq242.snapshot()["recent_limit"] == 25
+            for i in range(28):
+                tq242.track_job("comparison", f"Comp {i}", lambda _p, idx=i: f"done {idx}")
+            snap242 = tq242.snapshot()
+            assert len(snap242["recent"]) == 25 and snap242["running_jobs"] == []
+            try:
+                tq242.track_job("roadmap", "Broken Roadmap", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+                raise AssertionError("Expected RuntimeError")
+            except RuntimeError as exc:
+                assert "boom" in str(exc)
+            snap_after_err = tq242.snapshot()
+            assert snap_after_err["running_jobs"] == [] and snap_after_err["recent"][0]["status"] == "failed"
+            dict_ret = tq242.track_job(
+                "roadmap",
+                "Dict Result",
+                lambda _p: {"ok": True, "svg": "<svg>huge</svg>", "version": 2},
+                result_summary=lambda p: f"Roadmap v{p['version']}",
+            )
+            assert dict_ret["ok"] is True and dict_ret["svg"] == "<svg>huge</svg>"
+            assert tq242.snapshot()["recent"][0]["result"] == "Roadmap v2"
+
+            # 42. v2.4.2 KaTeX paired-number fix ($60$, $650,000$, $0.9$, $4096$-D) + currency range preservation + README/.gitignore hygiene.
+            node_paired_script = (
+                "const fs=require('fs'),vm=require('vm');"
+                f"const katex=require({json.dumps(katex_js_path)});"
+                "const ctx={console,setTimeout,clearTimeout,globalThis:null,katex,document:{getElementById:()=>null,querySelector:()=>null},fetch:()=>Promise.resolve({})};"
+                "ctx.globalThis=ctx;"
+                "vm.createContext(ctx);"
+                f"vm.runInContext(fs.readFileSync({json.dumps(core_js_path)},'utf8'),ctx);"
+                "const out=ctx.formatCardBody('Params $60$M, $650,000$ neurons, top-5 $0.9$, dim $4096$-D, cost $100 to $200, range $50-$80, single $100 USD.');"
+                "const ok=out.includes('katex')&&!out.includes('$60$')&&!out.includes('$650,000$')&&!out.includes('$0.9$')&&!out.includes('$4096$')&&out.includes('$100 to $200')&&out.includes('$50-$80')&&out.includes('$100 USD');"
+                "if(!ok){console.error(out);process.exit(1);}"
+            )
+            np_res = subprocess.run(["node", "-e", node_paired_script], capture_output=True, text=True)
+            assert np_res.returncode == 0, f"node paired-number KaTeX test failed: {np_res.stderr}"
+            assert "60 million" in la_src and "4096-D" in la_src
+            assert (ROOT / "README.md").is_file()
+            gi_txt = (ROOT / ".gitignore").read_text(encoding="utf-8")
+            for pat in ("*.db-wal", "*.db-shm", ".pytest_cache/", "*.bib", "*.ris", "backups/", "*.bak"):
+                assert pat in gi_txt, f"Missing .gitignore rule: {pat}"
+            as_txt = (ROOT / "agent_server.py").read_text(encoding="utf-8")
+            assert "_comparison_card_excerpt" in as_txt
+            assert "@app.patch('/library/comparison/<cid>')" in as_txt
+            assert "@app.patch('/library/roadmap/<rid>')" in as_txt
+            for route_sig in ("/library/comparison/<cid>", "/library/comparison/<cid>/version/<int:version>", "/library/roadmap/<rid>/version/<int:version>"):
+                assert route_sig in as_txt, f"Missing route in agent_server.py: {route_sig}"
 
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])

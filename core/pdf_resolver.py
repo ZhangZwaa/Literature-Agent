@@ -9,7 +9,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 PMC_S3_BUCKET = 'https://pmc-oa-opendata.s3.amazonaws.com'
-_PMC_UA = 'Literature-Agent/2.4.1 (+legal-open-access-resolver)'
+_PMC_UA = 'Literature-Agent/2.4.2 (+legal-open-access-resolver)'
 
 
 def normalize_pmcid(value):

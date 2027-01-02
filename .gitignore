@@ -17,13 +17,20 @@ Paper/
 downloads/
 mirrored_library/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.log
+backups/
+*.bak
+*.bib
+*.ris
 
 # Python / environments
 __pycache__/
 *.py[cod]
+.pytest_cache/
 .venv/
 venv/
 .envrc

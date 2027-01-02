@@ -1,4 +1,4 @@
-import json, urllib.parse
+import json, re, urllib.parse
 from .common import http_text, split_structured_query, institution_aliases
 
 BASE='https://api.openalex.org'
@@ -270,23 +270,147 @@ def fetch_citations(meta, sort='citations', limit=30, http_get=None):
     }
 
 
+_EDITION_SUFFIX_RE = re.compile(
+    r'(?i)(?:'
+    r'[\(\[]\s*(?:reprint|reprinted|republished|revised(?:\s+edition)?|extended(?:\s+version)?|'
+    r'updated(?:\s+edition)?|second\s+edition|2nd\s+ed\.?|3rd\s+ed\.?|1st\s+ed\.?|'
+    r'communications\s+of\s+the\s+acm|cacm|arxiv(?:\s+preprint)?|preprint|erratum|corrigendum|'
+    r'(?:19|20)\d{2})\s*[\)\]]'
+    r'|[\s:\-\u2013\u2014]+(?:reprint|reprinted|republished|revised\s+edition|extended\s+version|'
+    r'updated\s+edition|second\s+edition|2nd\s+ed\.?|communications\s+of\s+the\s+acm|cacm|'
+    r'erratum|corrigendum)\s*'
+    r')+$'
+)
+
+
+def normalize_milestone_title(title):
+    """Canonicalize paper titles across accents, punctuation, and reprint/edition suffixes."""
+    import unicodedata
+
+    s = unicodedata.normalize('NFKD', str(title or ''))
+    s = ''.join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r'\s+', ' ', s).strip().rstrip('.').strip()
+    while s:
+        cleaned = _EDITION_SUFFIX_RE.sub('', s).strip().rstrip(':.,;-\u2013\u2014').strip()
+        if cleaned == s:
+            break
+        s = cleaned
+    if ':' in s:
+        prefix, suffix = s.split(':', 1)
+        if (
+            len(prefix.strip()) >= 24
+            and len(prefix.strip().split()) >= 4
+            and re.search(
+                r'(?i)\b(?:reprint|extended|revised|special\s+issue|communications\s+of\s+the\s+acm|'
+                r'conference|proceedings|arxiv|preprint|version|supplement|edition)\b',
+                suffix,
+            )
+        ):
+            s = prefix.strip()
+    return re.sub(r'[^a-z0-9]+', ' ', s.lower()).strip()
+
+
+def _canon_milestone_rank(row):
+    yr_str = str(row.get('year') or '')
+    yr_num = int(yr_str[:4]) if yr_str[:4].isdigit() else 9999
+    return (int(row.get('cited_by_count') or 0), -yr_num, 1 if row.get('doi') else 0)
+
+
+def deduplicate_milestones(rows, library_dois=None, library_titles=None, min_overlap=None, seed_count=None, limit=None):
+    """Exclude library papers and collapse duplicate editions/reprints by canonical title."""
+    known_dois = {str(d).lower().replace('https://doi.org/', '').strip() for d in (library_dois or set()) if d}
+    known_titles = {normalize_milestone_title(t) for t in (library_titles or set()) if t}
+    known_titles.discard('')
+
+    merged = {}
+    for raw in rows or []:
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        doi = str(row.get('doi') or '').lower().replace('https://doi.org/', '').strip()
+        nt = normalize_milestone_title(row.get('title'))
+        if (doi and doi in known_dois) or (nt and nt in known_titles):
+            continue
+        wid = str(row.get('external_id') or '').strip()
+        group_key = nt or doi or wid
+        if not group_key:
+            continue
+        raw_seeds = row.get('_seed_indices')
+        seed_set = set(raw_seeds) if isinstance(raw_seeds, (list, tuple, set)) else set()
+        ov = int(row.get('overlap_count') or (len(seed_set) if seed_set else 0))
+        if group_key not in merged:
+            merged[group_key] = {
+                'row': row,
+                'seeds': seed_set,
+                'overlap': ov,
+                'ext_ids': {wid} if wid else set(),
+            }
+        else:
+            entry = merged[group_key]
+            if seed_set:
+                entry['seeds'].update(seed_set)
+                entry['overlap'] = max(entry['overlap'], len(entry['seeds']))
+            elif wid and wid not in entry['ext_ids']:
+                # Conservative merge when cached rows lack seed indices.
+                entry['overlap'] = max(entry['overlap'], ov)
+            else:
+                entry['overlap'] = max(entry['overlap'], ov)
+            if wid:
+                entry['ext_ids'].add(wid)
+            prev_cites = int(entry['row'].get('cited_by_count') or 0)
+            curr_cites = int(row.get('cited_by_count') or 0)
+            if _canon_milestone_rank(row) > _canon_milestone_rank(entry['row']):
+                winner = dict(row)
+                winner['cited_by_count'] = max(prev_cites, curr_cites)
+                entry['row'] = winner
+            else:
+                entry['row']['cited_by_count'] = max(prev_cites, curr_cites)
+
+    sc = int(seed_count or 0)
+    if sc <= 0:
+        inferred = max((int(e['row'].get('seed_count') or 0) for e in merged.values()), default=0)
+        sc = inferred
+    min_ov = int(min_overlap) if min_overlap is not None else 0
+
+    out = []
+    for entry in merged.values():
+        row = dict(entry['row'])
+        row.pop('_seed_indices', None)
+        ov = len(entry['seeds']) if entry['seeds'] else int(entry['overlap'] or 0)
+        if sc > 0:
+            ov = min(ov, sc) if ov > 0 else ov
+            row['seed_count'] = sc
+            row['co_citation_ratio'] = round(ov / float(sc), 3)
+        elif row.get('seed_count'):
+            row_sc = int(row['seed_count'])
+            if row_sc > 0:
+                row['co_citation_ratio'] = round(ov / float(row_sc), 3)
+        row['overlap_count'] = ov
+        if min_ov > 0 and ov < min_ov:
+            continue
+        out.append(row)
+    out.sort(key=lambda r: (float(r.get('co_citation_ratio') or 0.0), int(r.get('overlap_count') or 0), int(r.get('cited_by_count') or 0)), reverse=True)
+    if limit is not None:
+        return out[: max(1, int(limit))]
+    return out
+
+
 def find_missing_milestones(items_meta, library_dois=None, library_titles=None, min_overlap=2, limit=12, http_get=None):
     """Deterministic co-citation scan returning deduplicated foundational papers missing from the library."""
-    import re
-
-    def _nt(t):
-        return re.sub(r'[^a-z0-9]+', ' ', str(t or '').lower()).strip()
-
     getter = http_get if callable(http_get) else _get
     known_dois = {str(d).lower().replace('https://doi.org/', '').strip() for d in (library_dois or set()) if d}
-    known_titles = {_nt(t) for t in (library_titles or set()) if t}
+    known_titles = {normalize_milestone_title(t) for t in (library_titles or set()) if t}
+    known_titles.discard('')
     for m in items_meta or []:
         if m.get('doi'):
             known_dois.add(str(m['doi']).lower().replace('https://doi.org/', '').strip())
         if m.get('title'):
-            known_titles.add(_nt(m['title']))
+            nt = normalize_milestone_title(m['title'])
+            if nt:
+                known_titles.add(nt)
 
     wid_seeds = {}
+    seed_total = 0
     for seed_idx, m in enumerate(items_meta or []):
         w = fetch_work_by_identifiers(
             doi=m.get('doi', ''),
@@ -297,59 +421,45 @@ def find_missing_milestones(items_meta, library_dois=None, library_titles=None, 
         )
         if not w:
             continue
+        seed_total += 1
         for ref_url in w.get('referenced_works') or []:
             rid = str(ref_url or '').rstrip('/').rsplit('/', 1)[-1]
             if rid.startswith('W'):
                 wid_seeds.setdefault(rid, set()).add(seed_idx)
 
-    min_ov = max(1, int(min_overlap or 2))
-    # Fetch candidates meeting min_overlap plus top singletons when deduplication may push overlap >= min_overlap.
-    ranked_wids = sorted(wid_seeds.items(), key=lambda kv: len(kv[1]), reverse=True)
-    top_ids = [wid for wid, seeds in ranked_wids if len(seeds) >= min_ov][:60]
-    if not top_ids:
+    if not wid_seeds:
         return []
-    # Include extra referenced works if needed so duplicate editions cited by distinct seeds can merge cleanly.
-    fetch_ids = list(top_ids)
-    for wid, seeds in ranked_wids:
-        if wid in fetch_ids or len(fetch_ids) >= 45:
+    min_ov = max(1, int(min_overlap or 2))
+    ranked_wids = sorted(wid_seeds.items(), key=lambda kv: len(kv[1]), reverse=True)
+    fetch_ids = [wid for wid, seeds in ranked_wids if len(seeds) >= min_ov][:50]
+    # Include top singleton refs as well so distinct editions cited by different seeds can merge to >= min_ov.
+    for wid, _seeds in ranked_wids:
+        if wid in fetch_ids or len(fetch_ids) >= 50:
             continue
         fetch_ids.append(wid)
+    if not fetch_ids:
+        return []
 
     try:
-        d = getter('/works', {'filter': 'openalex:' + '|'.join(fetch_ids[:45]), 'per-page': min(50, len(fetch_ids))})
+        d = getter('/works', {'filter': 'openalex:' + '|'.join(fetch_ids[:50]), 'per-page': min(50, len(fetch_ids))})
         works = d.get('results') or []
     except Exception:
         return []
 
-    def _canon_rank(row):
-        yr_str = str(row.get('year') or '')
-        yr_num = int(yr_str[:4]) if yr_str[:4].isdigit() else 9999
-        return (int(row.get('cited_by_count') or 0), -yr_num, 1 if row.get('doi') else 0)
-
-    merged = {}
+    rows = []
     for w in works:
         row = _format_work(w)
         wid = row['external_id']
-        doi = str(row.get('doi') or '').lower().strip()
-        nt = _nt(row.get('title'))
-        if (doi and doi in known_dois) or (nt and nt in known_titles):
-            continue
-        group_key = nt or wid
-        seeds = set(wid_seeds.get(wid) or ())
-        if group_key not in merged:
-            merged[group_key] = {'row': row, 'seeds': seeds}
-        else:
-            merged[group_key]['seeds'].update(seeds)
-            if _canon_rank(row) > _canon_rank(merged[group_key]['row']):
-                merged[group_key]['row'] = row
+        row['_seed_indices'] = sorted(wid_seeds.get(wid) or ())
+        row['overlap_count'] = len(row['_seed_indices'])
+        rows.append(row)
 
-    out = []
-    for entry in merged.values():
-        ov = len(entry['seeds'])
-        if ov < min_ov:
-            continue
-        row = entry['row']
-        row['overlap_count'] = ov
-        out.append(row)
-    out.sort(key=lambda r: (r['overlap_count'], r['cited_by_count']), reverse=True)
-    return out[: max(1, int(limit or 12))]
+    eff_seeds = seed_total or len(items_meta or [])
+    return deduplicate_milestones(
+        rows,
+        library_dois=known_dois,
+        library_titles=known_titles,
+        min_overlap=min_ov,
+        seed_count=eff_seeds,
+        limit=max(1, int(limit or 12)),
+    )
