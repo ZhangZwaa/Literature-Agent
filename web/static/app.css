@@ -131,8 +131,8 @@ body.library-expanded-mode .compacttree{max-height:calc(100vh - 220px);min-heigh
 .roadmapMilestoneRow a{color:#1769e0;text-decoration:none}
 .roadmapMilestoneRow a:hover{text-decoration:underline}
 
-/* v2.4.1 5-card KPI bar, grouped toolbar, offline KaTeX/.math, queue & analyses modals, sticky roadmap rail */
-.cards{grid-template-columns:repeat(5,1fr)}
+/* v2.4.1 grouped toolbar, offline KaTeX/.math, queue & analyses modals, sticky roadmap rail */
+.cards{grid-template-columns:repeat(4,1fr)}
 @media(max-width:920px){.cards{grid-template-columns:repeat(2,1fr)}}
 .cardClickable{cursor:pointer;transition:border-color .15s,box-shadow .15s}
 .cardClickable:hover{border-color:#b8c7dc;box-shadow:0 2px 8px rgba(23,105,224,.08)}
@@ -166,10 +166,12 @@ sub,sup{line-height:0}
 .roadmapStickyRail{position:sticky;left:0;top:0;width:0;height:0;overflow:visible;z-index:3;pointer-events:none}
 .roadmapStickyRailInner{position:relative;width:152px;pointer-events:none}
 .roadmapStickyTrack{position:absolute;left:14px;width:152px;display:flex;align-items:center;padding:0 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#1e293b;line-height:1.2;box-shadow:2px 0 6px rgba(15,23,42,.04);word-break:break-word}
-.rmNode,.rmEdge{transition:opacity .15s ease,stroke .15s ease,stroke-width .15s ease}
-.rmNode.rm-dim,.rmEdge.rm-dim{opacity:.18!important}
+.rmNode,.rmEdge,.rmEdgePill{transition:opacity .15s ease,stroke .15s ease,stroke-width .15s ease}
+.rmNode.rm-dim,.rmEdge.rm-dim,.rmEdgePill.rm-dim{opacity:.16!important}
 .rmNode.rm-focus rect:first-of-type{stroke:#1769e0;stroke-width:2.2}
 .rmEdge.rm-focus{opacity:1!important;stroke:#1769e0!important;stroke-width:2.4!important}
+.rmEdgePill.rm-focus{opacity:1!important}
+.rmEdgePill.rm-focus rect{stroke:#1769e0!important;stroke-width:1.2}
 
 .roadmapReadingTier{border:1px solid #e5e9f0;border-radius:8px;padding:10px 12px;background:#fbfcfe;margin-bottom:8px}
 .roadmapReadingTierTitle{font-weight:700;font-size:13.5px;color:#1e293b;margin-bottom:6px}
@@ -183,3 +185,32 @@ sub,sup{line-height:0}
 .roadmapRoleTag.role-benchmark{background:#fef3c7;color:#b45309}
 .roadmapRoleTag.role-application{background:#d1fae5;color:#047857}
 .roadmapRoleTag.role-survey{background:#cffafe;color:#0e7490}
+
+/* v2.4.2 stacked analysis headers, inline rename, outliers, gap actions, attention rows, milestone toggle */
+.analysisHeader{display:flex;flex-direction:column;gap:6px}
+.analysisTitleRow{display:flex;align-items:center;gap:8px;width:100%;flex-wrap:wrap}
+.analysisTitle{margin:0;flex:1 1 auto;min-width:200px;font-size:20px;line-height:1.3;overflow-wrap:anywhere;cursor:pointer}
+.analysisTitle:hover{color:#1769e0}
+.analysisEditBtn{flex:0 0 auto}
+.analysisRenameForm{display:flex;align-items:center;gap:6px;width:100%;flex:1 1 100%}
+.analysisRenameForm input{flex:1;min-width:200px;padding:7px 9px;border:1px solid #4c8bf5;border-radius:7px;font:inherit;font-size:15px;font-weight:600}
+.analysisMeta{width:100%}
+.analysisToolbar{display:flex;justify-content:flex-start;align-items:center;gap:6px;flex-wrap:wrap;width:100%;margin-top:2px}
+.analysisVersionRow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 8px;border-top:1px solid #eee;font-size:13px}
+.analysisVersionRow:first-child{border-top:0}
+.analysisVersionRow.active{background:#eef4ff;border-radius:6px}
+.analysisVersionMain{flex:1;min-width:0;cursor:pointer}
+
+.roadmapCohesionBanner{margin-top:10px;padding:9px 12px;border-radius:8px;border:1px solid #f5c36a;background:#fff8eb;color:#92400e;font-size:13px;line-height:1.45}
+.roadmapOutliersBox{border:1px solid #e5e9f0;border-radius:8px;background:#f8fafc;padding:10px 12px}
+.roadmapOutlierHead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.roadmapOutlierRow{padding:5px 0;border-top:1px solid #e8ecf1;font-size:13px;line-height:1.4}
+.roadmapOutlierRow:first-of-type{border-top:0}
+.roadmapGapActions{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.roadmapMoreToggle{margin-top:6px}
+
+.attentionGroupHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.attentionRowFlex{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:default}
+.attentionRowMain{flex:1;min-width:0;cursor:pointer}
+.attentionRowMain:hover{color:#1769e0}
+.attentionRowActions{display:flex;align-items:center;gap:6px;flex:0 0 auto;flex-wrap:wrap}

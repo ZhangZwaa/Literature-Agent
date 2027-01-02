@@ -369,7 +369,7 @@ ACCURACY RULES
 5. Do not repeat the same fact across sections unless essential for comprehension.
 6. Do not use markdown tables.
 7. Do not write anything after "Why useful to me:".
-8. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (core bottleneck in [Problem], core method/mechanism/scale in [Approach], headline quantitative gains and takeaway in [Results]). Never bold entire sentences or paragraphs. Wrap inline math symbols, Greek letters, subscripts/superscripts, inequalities, and formulas in standard $...$ LaTeX delimiters (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
+8. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (core bottleneck in [Problem], core method/mechanism/scale in [Approach], headline quantitative gains and takeaway in [Results]). Never bold entire sentences or paragraphs. Write plain counts, dataset sizes, percentages, dimensions, and standalone hyperparameters as plain text (e.g., 60 million, 1000-way, batch size 128, learning rate 0.01, 4096-D). Reserve $...$ LaTeX delimiters strictly for genuine mathematical formulas, variables, Greek letters, subscripts/superscripts, inequalities, and scientific notation (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
 
 PAPER METADATA
 Title: {title}
@@ -450,7 +450,7 @@ STRICT EVIDENCE RULES
 4. If a section is not supported by the abstract, write "Not stated in abstract." Do not infer it.
 5. Keep the card compact. Do not use markdown tables.
 6. Do not write anything after "Why useful to me:".
-7. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (never bold entire sentences). Split [Approach] or [Results] into 2 short paragraphs only if dense. In [Limitations], start each bullet with a short bold lead-in label (e.g., "- **Sample scope:** ..."). Wrap inline math symbols, Greek letters, subscripts/superscripts, inequalities, and formulas in standard $...$ LaTeX delimiters (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
+7. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (never bold entire sentences). Split [Approach] or [Results] into 2 short paragraphs only if dense. In [Limitations], start each bullet with a short bold lead-in label (e.g., "- **Sample scope:** ..."). Write plain counts, dataset sizes, percentages, dimensions, and standalone hyperparameters as plain text (e.g., 60 million, 1000-way, batch size 128, learning rate 0.01, 4096-D). Reserve $...$ LaTeX delimiters strictly for genuine mathematical formulas, variables, Greek letters, subscripts/superscripts, inequalities, and scientific notation (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
 
 TITLE: {title}
 DOI: {doi if doi else "Not stated"}

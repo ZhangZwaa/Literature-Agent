@@ -236,6 +236,78 @@ def related_local(item_key, limit=20, db_path=None):
     return sorted(out, key=lambda x: x['similarity'], reverse=True)[:limit]
 
 
+def compute_pairwise_cohesion(item_keys, db_path=None):
+    """Compute pairwise cosine cohesion among selected items using stored local embeddings."""
+    keys = [str(k).strip() for k in (item_keys or []) if str(k or '').strip()]
+    if len(keys) < 3:
+        return {'available': False, 'model': '', 'paper_count': 0, 'mean_pairwise': 0.0, 'per_paper': {}, 'low_overlap_keys': []}
+    placeholders = ','.join('?' for _ in keys)
+    with conn(db_path) as c:
+        rows = c.execute(
+            f'SELECT item_key, embedding_model, embedding_json FROM papers '
+            f'WHERE item_key IN ({placeholders}) AND embedding_json IS NOT NULL',
+            keys,
+        ).fetchall()
+    by_model = {}
+    for r in rows:
+        m = _canonicalize_stored_model_id(r['embedding_model'] or '')
+        try:
+            v = json.loads(r['embedding_json'])
+        except Exception:
+            continue
+        if not isinstance(v, list) or not v:
+            continue
+        norm = math.sqrt(sum(float(x) * float(x) for x in v))
+        if norm <= 0:
+            continue
+        unit = [float(x) / norm for x in v]
+        by_model.setdefault((m, len(unit)), []).append((str(r['item_key']), unit))
+    if not by_model:
+        return {'available': False, 'model': '', 'paper_count': 0, 'mean_pairwise': 0.0, 'per_paper': {}, 'low_overlap_keys': []}
+    (dom_model, _dim), vecs = max(by_model.items(), key=lambda kv: len(kv[1]))
+    if len(vecs) < 3:
+        return {'available': False, 'model': dom_model, 'paper_count': len(vecs), 'mean_pairwise': 0.0, 'per_paper': {}, 'low_overlap_keys': []}
+
+    n = len(vecs)
+    pair_scores = []
+    per_paper = {}
+    means = []
+    for i in range(n):
+        ki, vi = vecs[i]
+        sims = []
+        for j in range(n):
+            if i == j:
+                continue
+            _kj, vj = vecs[j]
+            sc = _cosine_dot(vi, vj)
+            sims.append(sc)
+            if i < j:
+                pair_scores.append(sc)
+        mean_s = sum(sims) / len(sims) if sims else 0.0
+        max_s = max(sims) if sims else 0.0
+        means.append(mean_s)
+        per_paper[ki] = {'mean': round(mean_s, 4), 'max': round(max_s, 4)}
+
+    sorted_means = sorted(means)
+    median_mean = sorted_means[len(sorted_means) // 2]
+    low_overlap = []
+    for k, st in per_paper.items():
+        if (st['mean'] < 0.42 and st['max'] < 0.50) or (n >= 4 and st['max'] < median_mean - 0.14):
+            low_overlap.append(k)
+
+    overall_mean = sum(pair_scores) / len(pair_scores) if pair_scores else 0.0
+    return {
+        'available': True,
+        'model': dom_model,
+        'paper_count': n,
+        'mean_pairwise': round(overall_mean, 4),
+        'min_pairwise': round(min(pair_scores), 4) if pair_scores else 0.0,
+        'max_pairwise': round(max(pair_scores), 4) if pair_scores else 0.0,
+        'per_paper': per_paper,
+        'low_overlap_keys': low_overlap,
+    }
+
+
 def search_local_embeddings(query, candidate_keys=None, limit=40, local_llm_cfg=None, db_path=None):
     """Compute cosine similarity against stored vectors of the active local embedding model."""
     q = str(query or '').strip()
@@ -377,7 +449,7 @@ def sync_cache_index(cache, local_llm_cfg=None, db_path=None, only_keys=None):
                     'VALUES(?,?,?,?,?,?,?) ON CONFLICT(item_key) DO UPDATE SET '
                     'doi=excluded.doi,title=excluded.title,abstract=excluded.abstract,'
                     'record_text=excluded.record_text,analysis_version=excluded.analysis_version',
-                    (skey, d.get('doi', ''), title, abstract, text[:12000], '', '2.4.1-local'),
+                    (skey, d.get('doi', ''), title, abstract, text[:12000], '', '2.4.2-local'),
                 )
 
                 if fn is None or embed_failed:

@@ -318,21 +318,56 @@ def _validate_or_build_reading_path(raw_rp, nodes, links=None, papers=None):
 
 
 def ensure_roadmap_compat(result, sources=None):
-    """Non-destructively enrich saved/legacy roadmaps with scientific roles and Guided Reading Path."""
+    """Non-destructively enrich saved/legacy roadmaps with roles, cohesion/outliers, and Guided Reading Path."""
     res = dict(result or {})
     src_by_key = {str(s.get("key") or ""): s for s in (sources or []) if isinstance(s, dict)}
+    outliers = []
+    outlier_keys = set()
+    for raw_o in res.get("outliers") or []:
+        if not isinstance(raw_o, dict):
+            continue
+        ok = str(raw_o.get("key") or "").strip()
+        if not ok or ok in outlier_keys:
+            continue
+        src = src_by_key.get(ok, {})
+        outlier_keys.add(ok)
+        outliers.append({
+            "paper_index": int(raw_o.get("paper_index") or src.get("index") or 0),
+            "key": ok,
+            "title": _clean_text(raw_o.get("title") or src.get("title") or ok, 220),
+            "year": _clean_text(raw_o.get("year") or src.get("year") or "", 12),
+            "reason": _clean_text(raw_o.get("reason") or "Weak thematic overlap with the remaining papers.", 260),
+        })
+    cohesion = str(res.get("cohesion") or "high").strip().lower()
+    if cohesion not in ("high", "mixed", "low"):
+        cohesion = "mixed" if outliers else "high"
+    res["cohesion"] = cohesion
+    res["cohesion_note"] = _clean_text(res.get("cohesion_note") or "", 320)
+    res["outliers"] = outliers
+
     nodes = []
     for raw_n in res.get("nodes") or []:
         if not isinstance(raw_n, dict):
             continue
+        nk = str(raw_n.get("key") or "").strip()
+        if nk in outlier_keys:
+            continue
         n = dict(raw_n)
-        src = src_by_key.get(str(n.get("key") or ""), {})
+        src = src_by_key.get(nk, {})
         n["role"] = _infer_paper_role(n.get("role"), paper=src, node=n)
         if not n.get("title") and src.get("title"):
             n["title"] = src["title"]
         nodes.append(n)
+    active_keys = {str(n.get("key") or "") for n in nodes}
+    links = [
+        ln for ln in (res.get("links") or [])
+        if isinstance(ln, dict)
+        and str(ln.get("from_key") or "") in active_keys
+        and str(ln.get("to_key") or "") in active_keys
+    ]
     res["nodes"] = nodes
-    res["reading_path"] = _validate_or_build_reading_path(res.get("reading_path"), nodes, res.get("links") or [], sources)
+    res["links"] = links
+    res["reading_path"] = _validate_or_build_reading_path(res.get("reading_path"), nodes, links, sources)
     return res
 
 
@@ -351,7 +386,7 @@ def _shorten_track_name(name, fallback="Evolution"):
     return out or s[:20].rstrip(" -/,&")
 
 
-def build_roadmap_prompt(papers, scope_label="", output_language="english"):
+def build_roadmap_prompt(papers, scope_label="", output_language="english", cohesion_hint=None):
     lang = {
         "english": "English",
         "chinese": "Chinese",
@@ -381,10 +416,39 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
             lines.append("Metadata only (no Research Card or abstract available).")
         blocks.append("\n".join(lines))
 
+    hint_block = ""
+    if isinstance(cohesion_hint, dict) and cohesion_hint.get("available"):
+        low_keys = set(str(k) for k in (cohesion_hint.get("low_overlap_keys") or []))
+        per_p = cohesion_hint.get("per_paper") or {}
+        if low_keys:
+            low_lines = []
+            for p in papers:
+                if p["key"] in low_keys:
+                    st = per_p.get(p["key"], {})
+                    low_lines.append(
+                        f"- [{p['index']}] key={p['key']} ({p['title'][:60]}): "
+                        f"mean_sim={st.get('mean', 0):.2f}, max_sim={st.get('max', 0):.2f}"
+                    )
+            if low_lines:
+                hint_block = (
+                    "\nEMBEDDING COHESION HINT (objective local vector similarity signal; "
+                    f"set mean pairwise similarity={float(cohesion_hint.get('mean_pairwise') or 0.0):.2f}):\n"
+                    "The following papers show unusually low semantic overlap with the rest of the set. "
+                    "Verify whether they are genuinely off-topic outliers (e.g., unrelated domain or mis-fetched PDF) "
+                    "before placing them in `outliers`:\n"
+                    + "\n".join(low_lines)
+                    + "\n"
+                )
+
     scope_line = f"Scope / Topic: {scope_label}\n" if scope_label else ""
     schema = {
         "title": "4-10 word descriptive roadmap title",
         "summary": "2-4 sentence chronological synthesis of paradigm shifts",
+        "cohesion": "high|mixed|low",
+        "cohesion_note": "1 short sentence explaining cohesion or empty string when high",
+        "outliers": [
+            {"paper_index": 9, "key": "OUTLIER_KEY", "reason": "Why it does not belong to the main lineage"}
+        ],
         "tracks": [
             {"id": "track_1", "name": "Short label (<=20 chars)", "description": "1 short sentence"}
         ],
@@ -398,7 +462,7 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
                 "role": "foundational|method|benchmark|application|survey",
                 "stage": "Foundation|Scaling|Refinement|Application|Evaluation",
                 "bottleneck_addressed": "prior limitation tackled",
-                "methodological_leap": "core technical advance",
+                "methodological_leap": "Crisp 4-8 word core breakthrough phrase",
                 "key_result": "headline empirical finding",
                 "remaining_limitation": "unresolved weakness",
             }
@@ -407,7 +471,7 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
             {
                 "from_key": "KEY_A",
                 "to_key": "KEY_B",
-                "relation": "addresses_limitation|extends|contrasts|combines|evaluates",
+                "relation": "extends|improves|adapts|backbone_for",
                 "bottleneck_addressed": "what limitation of A prompted B",
                 "leap": "how B moved beyond A",
             }
@@ -439,17 +503,19 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
         ],
     }
     return (
-        "You are a rigorous scientific synthesis architect building a Tech Evolution Roadmap and Research Gaps map.\n"
+        "You are a rigorous scientific synthesis architect building a topology-aware Tech Evolution Roadmap and Research Gaps map.\n"
         f"{scope_line}"
         f"Output language: {lang}. Keep JSON keys strictly in English.\n"
+        f"{hint_block}"
         "RULES:\n"
         "1. Use ONLY evidence explicitly present in the supplied papers (respect each paper's Evidence level; never invent full-text claims for Abstract or Metadata-only papers).\n"
-        "2. Group papers into 1-4 coherent technical evolution tracks with SHORT names (2-3 words, <= 20 characters, e.g., Benchmarks, Backbones, Dense & Detection, Domain Apps).\n"
-        "3. Include EVERY supplied paper exactly once in `nodes`, preserving its exact `key` and `paper_index`, and assign `role` strictly from: foundational, method, benchmark, application, survey.\n"
-        "4. Build directed `links` connecting earlier/prior papers to later papers that build on or solve their bottlenecks.\n"
-        "5. Cluster 3-5 recurring unsolved `research_gaps` grounded in the supplied limitations with valid `paper_indices`.\n"
-        "6. Build `reading_path` with 3 ordered tiers (Tier 1: Foundations, Tier 2: Core Methods, Tier 3: Applications & Frontier), placing each paper once with a 1-line reading `focus`.\n"
-        "7. Return valid JSON ONLY matching SCHEMA (no Markdown fences, no commentary).\n\n"
+        "2. Adaptive track count (1-4): Emit 1 SINGLE track when all in-scope papers belong to one cohesive lineage. Do NOT artificially split a single topic into fragmented 1-paper tracks. Use short track names (2-3 words, <= 20 chars).\n"
+        "3. Outlier isolation: If 1-2 (or more) papers are clearly off-topic outliers (unrelated domain or mis-fetched PDF), place them in `outliers` with a concise `reason` instead of creating a bogus track or stretching the timeline. Set `cohesion` to `mixed` or `low` and add a concise `cohesion_note`. Never put every paper in `outliers`.\n"
+        "4. Include EVERY non-outlier paper exactly once in `nodes` (preserving exact `key` and `paper_index`), assign `role` strictly from: foundational, method, benchmark, application, survey, and write `methodological_leap` as a crisp 4-8 word phrase.\n"
+        "5. STRICT evidence-backed `links` ONLY: use `extends`, `improves`, `adapts`, or `backbone_for`. NEVER connect papers merely because they share a track or follow chronologically. Drop generic 'both evaluated on ImageNet' links. Disconnected nodes, disconnected subgraphs, and an empty `links: []` array are explicitly valid when papers lack direct lineage.\n"
+        "6. Precise `research_gaps` (0-5, typically 1-3): output ONLY genuinely recurring, concrete, still-unsolved gaps backed by the supplied papers. Explicitly EXCLUDE historical limitations already solved by later papers in this set. Return `[]` if no strong unsolved gap exists.\n"
+        "7. Build `reading_path` with up to 3 ordered tiers (Tier 1: Foundations, Tier 2: Core Methods, Tier 3: Applications & Frontier) covering non-outlier nodes with a 1-line reading `focus`.\n"
+        "8. Return valid JSON ONLY matching SCHEMA (no Markdown fences, no commentary).\n\n"
         f"SCHEMA={json.dumps(schema, ensure_ascii=False)}\n\n"
         "PAPERS:\n" + "\n\n".join(blocks)
     )
@@ -462,8 +528,7 @@ def _clean_text(val, max_len=420):
 
 def _build_fallback_roadmap(papers, fallback_title="Research Roadmap"):
     nodes = []
-    links = []
-    for i, p in enumerate(papers):
+    for p in papers:
         short = " ".join(p["title"].split()[:6])
         if len(p["title"].split()) > 6:
             short += "..."
@@ -479,38 +544,66 @@ def _build_fallback_roadmap(papers, fallback_title="Research Roadmap"):
             "stage": "Chronological",
             "evidence_level": p["evidence_level"],
             "bottleneck_addressed": p["problem"][:200] or "See source paper",
-            "methodological_leap": p["approach"][:200] or "Structured synthesis unavailable",
+            "methodological_leap": _clean_text(p["approach"] or "Structured synthesis unavailable", 68),
             "key_result": p["results"][:200] or "See source paper",
             "remaining_limitation": p["limitations"][:200] or "Not stated",
         })
-        if i > 0:
-            links.append({
-                "from_key": papers[i - 1]["key"],
-                "to_key": p["key"],
-                "relation": "chronological",
-                "bottleneck_addressed": "",
-                "leap": "Subsequent publication in selected set",
-            })
     return {
         "title": _clean_text(fallback_title, 100) or "Research Roadmap",
-        "summary": "Chronological fallback roadmap generated from available paper metadata and Research Cards.",
-        "tracks": [{"id": "track_main", "name": "Timeline", "description": "Papers ordered by publication year."}],
+        "summary": "Chronological fallback roadmap generated from available paper metadata and Research Cards (no unverified links inferred).",
+        "cohesion": "high",
+        "cohesion_note": "",
+        "outliers": [],
+        "tracks": [{"id": "track_main", "name": "Timeline", "description": "Papers ordered by publication year without auto-chained edges."}],
         "nodes": nodes,
-        "links": links,
+        "links": [],
         "research_gaps": [],
-        "reading_path": _build_default_reading_path(nodes, links),
+        "reading_path": _build_default_reading_path(nodes, []),
         "fallback": True,
     }
 
 
 def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadmap"):
-    """Validate LLM roadmap JSON and guarantee every paper, role, and reading tier cleanly."""
+    """Validate LLM roadmap JSON with adaptive tracks, outlier isolation, strict links, and 0-5 gaps."""
     obj = _extract_json_object(raw_text)
     if not obj:
         return _build_fallback_roadmap(papers, fallback_title=fallback_title)
 
     by_key = {p["key"]: p for p in papers}
     by_idx = {p["index"]: p for p in papers}
+
+    # Validate outliers first, always keeping at least 1 paper in the graph.
+    outliers = []
+    outlier_keys = set()
+    max_outliers = max(0, len(papers) - 1)
+    for raw_o in obj.get("outliers") or []:
+        if len(outliers) >= max_outliers:
+            break
+        if not isinstance(raw_o, dict):
+            continue
+        p = by_key.get(str(raw_o.get("key") or "").strip())
+        if p is None:
+            try:
+                p = by_idx.get(int(raw_o.get("paper_index")))
+            except Exception:
+                p = None
+        if p is None or p["key"] in outlier_keys:
+            continue
+        outlier_keys.add(p["key"])
+        outliers.append({
+            "paper_index": p["index"],
+            "key": p["key"],
+            "title": p["title"],
+            "year": p["year"],
+            "reason": _clean_text(raw_o.get("reason") or "Weak thematic overlap with the core paper set.", 260),
+        })
+
+    cohesion = str(obj.get("cohesion") or "").strip().lower()
+    if cohesion not in ("high", "mixed", "low"):
+        cohesion = "mixed" if outliers else "high"
+    cohesion_note = _clean_text(obj.get("cohesion_note") or "", 320)
+    if cohesion in ("mixed", "low") and not cohesion_note and outliers:
+        cohesion_note = f"{len(outliers)} weakly related paper(s) were isolated from the main evolution graph."
 
     tracks = []
     seen_tracks = set()
@@ -542,7 +635,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
                 p = by_idx.get(int(n.get("paper_index")))
             except Exception:
                 p = None
-        if p is None or p["key"] in nodes_by_key:
+        if p is None or p["key"] in outlier_keys or p["key"] in nodes_by_key:
             continue
         tid = str(n.get("track_id") or "").strip()
         if tid not in valid_track_ids:
@@ -562,14 +655,16 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
             "stage": _clean_text(n.get("stage") or "", 40),
             "evidence_level": p["evidence_level"],
             "bottleneck_addressed": _clean_text(n.get("bottleneck_addressed") or "", 320),
-            "methodological_leap": _clean_text(n.get("methodological_leap") or "", 320),
+            "methodological_leap": _clean_text(n.get("methodological_leap") or "", 220),
             "key_result": _clean_text(n.get("key_result") or "", 320),
             "remaining_limitation": _clean_text(n.get("remaining_limitation") or "", 320),
         }
 
-    # Guarantee every selected paper appears exactly once.
+    # Guarantee every non-outlier paper appears exactly once.
     nodes = []
     for p in papers:
+        if p["key"] in outlier_keys:
+            continue
         if p["key"] in nodes_by_key:
             nodes.append(nodes_by_key[p["key"]])
         else:
@@ -586,11 +681,12 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
                 "stage": "",
                 "evidence_level": p["evidence_level"],
                 "bottleneck_addressed": p["problem"][:220],
-                "methodological_leap": p["approach"][:220],
+                "methodological_leap": _clean_text(p["approach"] or "", 120),
                 "key_result": p["results"][:220],
                 "remaining_limitation": p["limitations"][:220],
             })
 
+    active_keys = {n["key"] for n in nodes}
     links = []
     seen_edges = set()
     for ln in obj.get("links") or []:
@@ -598,7 +694,10 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
             continue
         fk = str(ln.get("from_key") or "").strip()
         tk = str(ln.get("to_key") or "").strip()
-        if fk not in by_key or tk not in by_key or fk == tk:
+        if fk not in active_keys or tk not in active_keys or fk == tk:
+            continue
+        rel = _clean_text(ln.get("relation") or "extends", 40).lower()
+        if rel == "chronological":
             continue
         if (fk, tk) in seen_edges:
             continue
@@ -606,13 +705,13 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
         links.append({
             "from_key": fk,
             "to_key": tk,
-            "relation": _clean_text(ln.get("relation") or "extends", 40),
+            "relation": rel or "extends",
             "bottleneck_addressed": _clean_text(ln.get("bottleneck_addressed") or "", 260),
             "leap": _clean_text(ln.get("leap") or "", 260),
         })
 
     gaps = []
-    for g in (obj.get("research_gaps") or [])[:6]:
+    for g in (obj.get("research_gaps") or [])[:5]:
         if not isinstance(g, dict):
             continue
         g_title = _clean_text(g.get("title") or "", 100)
@@ -626,7 +725,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
                 pi = int(raw_i)
             except Exception:
                 continue
-            if pi in by_idx and pi not in p_indices:
+            if pi in by_idx and by_idx[pi]["key"] in active_keys and pi not in p_indices:
                 p_indices.append(pi)
                 p_keys.append(by_idx[pi]["key"])
         sev = str(g.get("severity") or "medium").strip().lower()
@@ -649,6 +748,9 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
     return {
         "title": _clean_text(obj.get("title") or fallback_title, 110) or fallback_title,
         "summary": _clean_text(obj.get("summary") or "", 800),
+        "cohesion": cohesion,
+        "cohesion_note": cohesion_note,
+        "outliers": outliers,
         "tracks": tracks,
         "nodes": nodes,
         "links": links,
@@ -778,6 +880,56 @@ def update_roadmap_milestones(roadmap_id, milestones, db_path=None):
     return True
 
 
+def rename_roadmap(roadmap_id, new_title, db_path=None):
+    clean = _clean_text(new_title, 120)
+    if not clean:
+        return None
+    now = _now_iso()
+    with conn(db_path) as c:
+        row = c.execute("SELECT versions_json FROM roadmaps WHERE roadmap_id=?", (str(roadmap_id or ""),)).fetchone()
+        if not row:
+            return None
+        try:
+            versions = json.loads(row["versions_json"] or "[]")
+        except Exception:
+            versions = []
+        # Keep the latest version title aligned with the custom display title.
+        for ver in versions:
+            if isinstance(ver, dict) and isinstance(ver.get("result"), dict):
+                ver["result"]["title"] = clean
+        c.execute(
+            "UPDATE roadmaps SET title=?, versions_json=?, updated_at=? WHERE roadmap_id=?",
+            (clean, json.dumps(versions, ensure_ascii=False), now, str(roadmap_id)),
+        )
+    return get_roadmap(roadmap_id, db_path=db_path)
+
+
+def delete_roadmap_version(roadmap_id, version_num, db_path=None):
+    """Delete a 1-based version from a roadmap; remove the parent roadmap if it was the last version."""
+    rid = str(roadmap_id or "")
+    now = _now_iso()
+    with conn(db_path) as c:
+        row = c.execute("SELECT versions_json FROM roadmaps WHERE roadmap_id=?", (rid,)).fetchone()
+        if not row:
+            return None
+        try:
+            versions = json.loads(row["versions_json"] or "[]")
+        except Exception:
+            versions = []
+        idx = int(version_num) - 1
+        if idx < 0 or idx >= len(versions):
+            return {"error": "Version not found", "remaining_versions": len(versions), "deleted_roadmap": False}
+        versions.pop(idx)
+        if not versions:
+            c.execute("DELETE FROM roadmaps WHERE roadmap_id=?", (rid,))
+            return {"deleted_roadmap": True, "remaining_versions": 0}
+        c.execute(
+            "UPDATE roadmaps SET versions_json=?, updated_at=? WHERE roadmap_id=?",
+            (json.dumps(versions, ensure_ascii=False), now, rid),
+        )
+        return {"deleted_roadmap": False, "remaining_versions": len(versions)}
+
+
 def delete_roadmap(roadmap_id, db_path=None):
     with conn(db_path) as c:
         cur = c.execute("DELETE FROM roadmaps WHERE roadmap_id=?", (str(roadmap_id or ""),))
@@ -785,7 +937,7 @@ def delete_roadmap(roadmap_id, db_path=None):
 
 
 def scan_roadmap_milestones(roadmap_record, cache, min_overlap=2, limit=12, http_get=None, db_path=None):
-    """Deterministic 0-LLM OpenAlex co-citation scan for missing foundational papers."""
+    """Deterministic OpenAlex co-citation scan for missing foundational papers."""
     from sources.openalex import find_missing_milestones
 
     items_map = (cache.get("items") or {}) if isinstance(cache, dict) else {}
@@ -821,27 +973,47 @@ def _xml_esc(text):
     return html.escape(str(text or ""), quote=True)
 
 
-def _wrap_label_lines(text, width=25, max_lines=2):
+def _wrap_label_lines(text, width=25, max_lines=2, break_long_words=True):
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     if not clean:
         return ["Untitled"]
-    wrapped = textwrap.wrap(clean, width=width, break_long_words=True, break_on_hyphens=True)
+    wrapped = textwrap.wrap(clean, width=width, break_long_words=break_long_words, break_on_hyphens=True)
     if len(wrapped) <= max_lines:
         return wrapped
     kept = wrapped[:max_lines]
     last = kept[-1].rstrip(" .,-;:")
     if len(last) >= width - 1:
-        last = last[: max(1, width - 3)].rstrip()
+        cut = last[: max(1, width - 3)].rstrip()
+        if " " in cut and len(cut) > width // 2:
+            cut = cut.rsplit(" ", 1)[0].rstrip(" .,-;:")
+        last = cut
     kept[-1] = last + "..."
     return kept
+
+
+_EDGE_PILL_LABELS = {
+    "extends": "extends",
+    "improves": "improves",
+    "adapts": "adapts",
+    "backbone_for": "backbone",
+    "addresses_limitation": "addresses",
+    "contrasts": "contrasts",
+    "combines": "combines",
+    "evaluates": "evaluates",
+}
 
 
 def roadmap_to_svg(result, sources=None):
     """Render a self-contained, XML-safe true-timeline swimlane SVG (zero external CDNs)."""
     res = ensure_roadmap_compat(result, sources)
+    outlier_keys = {str(o.get("key") or "") for o in (res.get("outliers") or []) if isinstance(o, dict)}
     tracks = list(res.get("tracks") or [{"id": "track_main", "name": "Timeline"}])
-    nodes = list(res.get("nodes") or [])
-    links = list(res.get("links") or [])
+    nodes = [n for n in (res.get("nodes") or []) if str(n.get("key") or "") not in outlier_keys]
+    active_keys = {str(n.get("key") or "") for n in nodes}
+    links = [
+        ln for ln in (res.get("links") or [])
+        if str(ln.get("from_key") or "") in active_keys and str(ln.get("to_key") or "") in active_keys
+    ]
     title = str(res.get("title") or "Research Roadmap")
 
     # Group nodes into chronological year columns.
@@ -860,6 +1032,7 @@ def roadmap_to_svg(result, sources=None):
     for n in nodes:
         tid = n.get("track_id") if n.get("track_id") in by_track else tracks[0]["id"]
         by_track[tid].append(n)
+    used_tracks = [t for t in tracks if by_track.get(t["id"])] or [tracks[0]]
     for tid in by_track:
         by_track[tid].sort(key=lambda x: (_year_sort_key(x.get("year")), int(x.get("paper_index") or 0)))
 
@@ -868,23 +1041,24 @@ def roadmap_to_svg(result, sources=None):
     left_pad = 188
     ruler_y = 74
     lane_start_y = 112
-    card_w = 216
-    card_h = 104
-    col_gap = 46
-    stack_gap = 12
-    lane_pad_y = 16
+    card_w = 224
+    card_h = 122
+    col_gap = 64
+    stack_gap = 16
+    lane_pad_y = 18
     lane_gap = 14
 
     col_step = card_w + col_gap
     right_pad = 36
-    width = max(840, left_pad + len(year_cols) * card_w + max(0, len(year_cols) - 1) * col_gap + right_pad)
+    width = max(860, left_pad + len(year_cols) * card_w + max(0, len(year_cols) - 1) * col_gap + right_pad)
 
     # Pre-compute vertical stacking and lane heights per (track_id, year_col).
     positions = {}
     node_track = {}
+    node_boxes = []
     lane_meta = []
     cur_y = lane_start_y
-    for r_idx, t in enumerate(tracks):
+    for r_idx, t in enumerate(used_tracks):
         tid = t["id"]
         cell_buckets = {}
         for n in by_track[tid]:
@@ -899,6 +1073,7 @@ def roadmap_to_svg(result, sources=None):
                 ny = cur_y + lane_pad_y + s_i * (card_h + stack_gap)
                 positions[n["key"]] = (nx, ny)
                 node_track[n["key"]] = tid
+                node_boxes.append((nx - 2, ny - 2, nx + card_w + 2, ny + card_h + 2))
         cur_y += lane_h + lane_gap
 
     height = cur_y + 18
@@ -968,7 +1143,8 @@ def roadmap_to_svg(result, sources=None):
             f'<text x="{cx:.1f}" y="{ruler_y + 14}" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">{_xml_esc(ylbl)}</text>'
         )
 
-    # Directed evolution edges drawn behind node cards (cross-track dimmed by default).
+    # Directed evolution edges drawn behind node cards (0 links is valid).
+    edge_pill_candidates = []
     for ln in links:
         fk = str(ln.get("from_key") or "")
         tk = str(ln.get("to_key") or "")
@@ -981,21 +1157,24 @@ def roadmap_to_svg(result, sources=None):
             sx, sy = x1 + card_w / 2, y1 + card_h if y1 < y2 else y1
             ex, ey = x2 + card_w / 2, y2 if y1 < y2 else y2 + card_h
             cx1, cy1, cx2, cy2 = sx + 30, (sy + ey) / 2, ex + 30, (sy + ey) / 2
+            mx, my = 0.125 * sx + 0.375 * cx1 + 0.375 * cx2 + 0.125 * ex, 0.125 * sy + 0.375 * cy1 + 0.375 * cy2 + 0.125 * ey
         elif x1 < x2:
             sx, sy = x1 + card_w, y1 + card_h / 2
             ex, ey = x2, y2 + card_h / 2
-            dx = max(22, (ex - sx) * 0.42)
+            dx = max(24, (ex - sx) * 0.42)
             cx1, cy1, cx2, cy2 = sx + dx, sy, ex - dx, ey
+            mx, my = 0.125 * sx + 0.375 * cx1 + 0.375 * cx2 + 0.125 * ex, 0.125 * sy + 0.375 * cy1 + 0.375 * cy2 + 0.125 * ey
         else:
             sx, sy = x1, y1 + card_h / 2
             ex, ey = x2 + card_w, y2 + card_h / 2
             cx1, cy1, cx2, cy2 = sx - 28, sy - 24, ex + 28, ey - 24
-        rel = str(ln.get("relation") or "extends")
+            mx, my = 0.125 * sx + 0.375 * cx1 + 0.375 * cx2 + 0.125 * ex, 0.125 * sy + 0.375 * cy1 + 0.375 * cy2 + 0.125 * ey
+        rel = str(ln.get("relation") or "extends").strip().lower()
         edge_tip = f"{rel}: {ln.get('bottleneck_addressed','')} -> {ln.get('leap','')}".strip(" :->")
         cls = "rmEdge rmEdgeCross" if is_cross else "rmEdge"
         stroke = "#94a3b8" if is_cross else "#64748b"
         dash = ' stroke-dasharray="5 4"' if is_cross else ""
-        op = "0.38" if is_cross else "0.85"
+        op = "0.42" if is_cross else "0.88"
         marker = "url(#rm-arrow-cross)" if is_cross else "url(#rm-arrow)"
         svg_parts.append(
             f'<path class="{cls}" data-from-key="{_xml_esc(fk)}" data-to-key="{_xml_esc(tk)}" '
@@ -1003,8 +1182,46 @@ def roadmap_to_svg(result, sources=None):
             f'fill="none" stroke="{stroke}" stroke-width="1.6"{dash} opacity="{op}" marker-end="{marker}">'
             f'<title>{_xml_esc(edge_tip)}</title></path>'
         )
+        pill_txt = _EDGE_PILL_LABELS.get(rel, rel.replace("_", " ")[:14])
+        if pill_txt:
+            edge_pill_candidates.append((fk, tk, mx, my, pill_txt, is_cross, edge_tip))
 
-    # Paper nodes with role accent, short label, and 1-line breakthrough snippet.
+    # Semantic edge label pills with white <rect> background and collision avoidance.
+    def _overlaps(box_a, box_b):
+        return not (box_a[2] <= box_b[0] or box_a[0] >= box_b[2] or box_a[3] <= box_b[1] or box_a[1] >= box_b[3])
+
+    placed_pills = []
+    for fk, tk, mx, my, pill_txt, is_cross, edge_tip in edge_pill_candidates:
+        pw = max(44, len(pill_txt) * 5.8 + 14)
+        ph = 16
+        chosen = None
+        for dy in (0, -18, 18, -36, 36):
+            px = mx - pw / 2
+            py = my - ph / 2 + dy
+            if px < left_pad - 6 or px + pw > width - 14 or py < lane_start_y - 4 or py + ph > height - 8:
+                continue
+            cand = (px - 2, py - 2, px + pw + 2, py + ph + 2)
+            if any(_overlaps(cand, nb) for nb in node_boxes):
+                continue
+            if any(_overlaps(cand, pb) for pb in placed_pills):
+                continue
+            chosen = (px, py, cand)
+            break
+        if chosen is None:
+            continue
+        px, py, cand = chosen
+        placed_pills.append(cand)
+        pstroke = "#cbd5e1" if is_cross else "#94a3b8"
+        pfill_txt = "#64748b" if is_cross else "#334155"
+        svg_parts.append(
+            f'<g class="rmEdgePill" data-from-key="{_xml_esc(fk)}" data-to-key="{_xml_esc(tk)}" opacity="{"0.82" if is_cross else "0.96"}">'
+            f'<title>{_xml_esc(edge_tip)}</title>'
+            f'<rect x="{px:.1f}" y="{py:.1f}" width="{pw:.1f}" height="{ph}" rx="8" fill="#ffffff" fill-opacity="0.96" stroke="{pstroke}" stroke-width="0.9"/>'
+            f'<text x="{px + pw / 2:.1f}" y="{py + 11.5:.1f}" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="9.5" font-weight="600" fill="{pfill_txt}">{_xml_esc(pill_txt)}</text>'
+            f'</g>'
+        )
+
+    # Paper nodes with role accent, short label, and readable 2-line breakthrough summary.
     for n in nodes:
         key = str(n.get("key") or "")
         if key not in positions:
@@ -1013,9 +1230,9 @@ def roadmap_to_svg(result, sources=None):
         role = _infer_paper_role(n.get("role"), node=n)
         role_lbl, role_col = _ROLE_COLOR_MAP.get(role, ("Method", "#1d4ed8"))
         tid = node_track.get(key, "")
-        label_lines = _wrap_label_lines(n.get("short_label") or n.get("title") or "Paper", width=25, max_lines=2)
+        label_lines = _wrap_label_lines(n.get("short_label") or n.get("title") or "Paper", width=26, max_lines=2, break_long_words=False)
         snippet_src = n.get("methodological_leap") or n.get("key_result") or n.get("bottleneck_addressed") or ""
-        snippet_line = _wrap_label_lines(snippet_src, width=30, max_lines=1)[0] if snippet_src else ""
+        snippet_lines = _wrap_label_lines(snippet_src, width=32, max_lines=2, break_long_words=False) if snippet_src else []
         year_txt = str(n.get("year") or "—")
         idx_txt = f"[{n.get('paper_index','')}]"
         tooltip_parts = [
@@ -1032,6 +1249,7 @@ def roadmap_to_svg(result, sources=None):
             tooltip_parts.append("Limitation: " + n["remaining_limitation"])
         tip_text = "\n".join(tooltip_parts)
 
+        snip_y0 = ny + 84 if len(label_lines) >= 2 else ny + 72
         svg_parts.append(
             f'<g class="rmNode" data-paper-key="{_xml_esc(key)}" data-track-id="{_xml_esc(tid)}" data-role="{_xml_esc(role)}" tabindex="0" role="button" style="cursor:pointer">'
             f'<title>{_xml_esc(tip_text)}</title>'
@@ -1044,10 +1262,9 @@ def roadmap_to_svg(result, sources=None):
                 f'<text x="{nx + 14}" y="{ny + 42 + li * 16}" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">{_xml_esc(ll)}</text>'
                 for li, ll in enumerate(label_lines)
             )
-            + (
-                f'<text x="{nx + 14}" y="{ny + card_h - 14}" font-family="Segoe UI, Arial, sans-serif" font-size="10.2" fill="#64748b">{_xml_esc(snippet_line)}</text>'
-                if snippet_line
-                else ""
+            + "".join(
+                f'<text x="{nx + 14}" y="{snip_y0 + si * 14}" font-family="Segoe UI, Arial, sans-serif" font-size="10.2" fill="#475569">{_xml_esc(sl)}</text>'
+                for si, sl in enumerate(snippet_lines)
             )
             + '</g>'
         )
@@ -1057,11 +1274,13 @@ def roadmap_to_svg(result, sources=None):
 
 
 def roadmap_to_markdown(result, sources=None, milestones=None):
-    """Export a validated roadmap as clean Markdown including Guided Reading Path."""
+    """Export a validated roadmap as clean Markdown including cohesion, outliers, and Guided Reading Path."""
     r = ensure_roadmap_compat(result, sources)
     lines = [f"# {r.get('title') or 'Research Roadmap'}", ""]
     if r.get("summary"):
         lines.extend([r["summary"], ""])
+    if r.get("cohesion_note"):
+        lines.extend([f"> **Cohesion ({r.get('cohesion', 'mixed')}):** {r['cohesion_note']}", ""])
 
     track_map = {t["id"]: t for t in (r.get("tracks") or [])}
     by_track = {}
@@ -1087,6 +1306,13 @@ def roadmap_to_markdown(result, sources=None, milestones=None):
                 lines.append(f"  - Key result: {n['key_result']}")
             if n.get("remaining_limitation"):
                 lines.append(f"  - Remaining limitation: {n['remaining_limitation']}")
+        lines.append("")
+
+    outliers = r.get("outliers") or []
+    if outliers:
+        lines.extend(["## Outliers / Weakly Related", ""])
+        for o in outliers:
+            lines.append(f"- **[{o.get('paper_index','')}] {o.get('title','Untitled')} ({o.get('year','')})** — {o.get('reason','')}")
         lines.append("")
 
     reading_path = r.get("reading_path") or []

@@ -10,10 +10,11 @@ function closeTaskQueueModal(){_stopTaskQueuePoll();const el=document.getElement
 function openTaskQueueModal(){openModal('taskQueueModal');refreshTaskQueue();_stopTaskQueuePoll();_taskQueueTimer=setInterval(()=>{const el=document.getElementById('taskQueueModal');if(!el||el.style.display==='none'){_stopTaskQueuePoll();return}refreshTaskQueue()},2000)}
 function _renderTaskQueue(q){
   const body=document.getElementById('taskQueueBody');if(!body)return;
-  const running=q.running||null,queued=q.queued||[],recent=q.recent||[];
-  let html='<div class="queueSection"><h3>Running</h3>';
-  if(running){
-    html+=`<div class="queueRow"><div class="queueRowMain"><div class="queueRowTitle">${esc(running.label||running.kind)} <span class="queueBadge running">Running</span></div><div class="muted">${esc(running.stage_message||running.stage||'Working…')}${running.started_at?' · started '+esc(formatLocalTimestamp(running.started_at)):''}</div></div></div>`;
+  const runningList=(Array.isArray(q.running_jobs)&&q.running_jobs.length)?q.running_jobs:(q.running?[q.running]:[]);
+  const queued=q.queued||[],recent=q.recent||[],cap=Number(q.recent_limit||25);
+  let html=`<div class="queueSection"><h3>Running (${runningList.length})</h3>`;
+  if(runningList.length){
+    html+=runningList.map(r=>`<div class="queueRow"><div class="queueRowMain"><div class="queueRowTitle">${esc(r.label||r.kind)} <span class="queueBadge running">Running</span></div><div class="muted">${esc(r.stage_message||r.stage||'Working…')}${r.started_at?' · started '+esc(formatLocalTimestamp(r.started_at)):''}</div></div></div>`).join('');
   }else{
     html+='<div class="muted">No job currently running.</div>';
   }
@@ -26,14 +27,14 @@ function _renderTaskQueue(q){
       const topDis=idx===0?'disabled':'';
       const upDis=idx===0?'disabled':'';
       const dnDis=idx===queued.length-1?'disabled':'';
-      return `<div class="queueRow"><div class="queueRowMain"><div class="queueRowTitle">#${idx+(running?2:1)} ${esc(j.label||j.kind)} <span class="queueBadge">Queued</span></div><div class="muted">${esc(j.kind)}${j.created_at?' · added '+esc(formatLocalTimestamp(j.created_at)):''}</div></div><div class="queueRowActions"><button type="button" class="secondary smallbtn" ${topDis} onclick="reorderQueuedJob('${safeId}','top')" title="Move to front">Top</button><button type="button" class="secondary smallbtn" ${upDis} onclick="reorderQueuedJob('${safeId}','up')" title="Move up">↑</button><button type="button" class="secondary smallbtn" ${dnDis} onclick="reorderQueuedJob('${safeId}','down')" title="Move down">↓</button><button type="button" class="dangerbtn smallbtn" onclick="cancelQueuedJob('${safeId}')">Cancel</button></div></div>`;
+      return `<div class="queueRow"><div class="queueRowMain"><div class="queueRowTitle">#${idx+(runningList.length?2:1)} ${esc(j.label||j.kind)} <span class="queueBadge">Queued</span></div><div class="muted">${esc(j.kind)}${j.created_at?' · added '+esc(formatLocalTimestamp(j.created_at)):''}</div></div><div class="queueRowActions"><button type="button" class="secondary smallbtn" ${topDis} onclick="reorderQueuedJob('${safeId}','top')" title="Move to front">Top</button><button type="button" class="secondary smallbtn" ${upDis} onclick="reorderQueuedJob('${safeId}','up')" title="Move up">↑</button><button type="button" class="secondary smallbtn" ${dnDis} onclick="reorderQueuedJob('${safeId}','down')" title="Move down">↓</button><button type="button" class="dangerbtn smallbtn" onclick="cancelQueuedJob('${safeId}')">Cancel</button></div></div>`;
     }).join('');
   }else{
     html+='<div class="muted">Queue is empty.</div>';
   }
   html+='</div>';
 
-  html+=`<div class="queueSection"><h3>Recent (${recent.length})</h3>`;
+  html+=`<div class="queueSection"><h3>Recent (${recent.length} · last ${cap})</h3>`;
   if(recent.length){
     html+=recent.map(j=>{
       const st=String(j.status||'done');

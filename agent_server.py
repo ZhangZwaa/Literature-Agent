@@ -19,13 +19,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.4.1"
+SERVER_VERSION = "2.4.2"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.4.1"
+SERVICE_VERSION = "2.4.2"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -72,6 +72,7 @@ from core.embeddings import (
     search_local_embeddings,
     score_texts_with_embeddings,
     ensure_scope_embeddings,
+    compute_pairwise_cohesion,
 )
 from core.roadmap_service import (
     collect_roadmap_papers,
@@ -81,6 +82,8 @@ from core.roadmap_service import (
     save_roadmap_version,
     list_roadmaps,
     get_roadmap,
+    rename_roadmap,
+    delete_roadmap_version,
     delete_roadmap,
     scan_roadmap_milestones,
     ensure_roadmap_compat,
@@ -88,7 +91,11 @@ from core.roadmap_service import (
     roadmap_to_markdown,
 )
 from core.task_queue import TaskQueueManager
-from core.knowledge_service import retrieve as knowledge_retrieve, build_prompt as knowledge_build_prompt
+from core.knowledge_service import (
+    retrieve as knowledge_retrieve,
+    find_papers as knowledge_find_papers,
+    build_prompt as knowledge_build_prompt,
+)
 from core.metadata_enrichment import enrich_metadata
 from core.research_card import research_card_for_item, strip_html, clear_card_cache, parse_filing_recommendations
 from core.settings_service import configure as configure_settings, deep_merge as _deep_merge, read_settings, write_settings, read_profile, write_profile, read_prompts, write_prompts
@@ -101,6 +108,7 @@ from sources.openalex import (
     resolve_author_identity as _openalex_resolve_author_identity,
     candidate_matches_identity as _openalex_candidate_matches_identity,
     fetch_citations as _openalex_fetch_citations,
+    deduplicate_milestones as _openalex_deduplicate_milestones,
 )
 from sources.crossref import search as _crossref_search
 from sources.semantic_scholar import search as _semantic_scholar_search, cooldown_remaining as _semantic_scholar_cooldown_remaining
@@ -127,7 +135,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -220,7 +228,7 @@ def _item_to_agent_envelope(item):
     }
 
 
-_task_queue = TaskQueueManager(name="literature-agent-queue")
+_task_queue = TaskQueueManager(name="literature-agent-queue", recent_limit=25)
 
 
 def _job_label(mode, item_key=None, force=False):
@@ -1751,7 +1759,8 @@ def knowledge_find():
         vec_scores=search_local_embeddings(question,candidate_keys=_cand_keys,limit=max(40,top_k*4),local_llm_cfg=_lcfg)
     except Exception:
         vec_scores={}
-    rows,stats=knowledge_retrieve(cache,question,limit=top_k,collection_key=str(data.get('collection_key') or '').strip() or None,include_subcollections=bool(data.get('include_subcollections',True)),threshold=float(data.get('threshold',28) or 28),vector_scores=vec_scores)
+    req_thr=data.get('threshold')
+    rows,stats=knowledge_find_papers(cache,question,limit=top_k,collection_key=str(data.get('collection_key') or '').strip() or None,include_subcollections=bool(data.get('include_subcollections',True)),threshold=float(req_thr) if req_thr is not None else 80.0,vector_scores=vec_scores)
     sources=[{'n':i+1,'key':r.get('key'),'title':r.get('title'),'year':r.get('year'),'evidence':r.get('evidence'),'relevance':r.get('relevance'),'has_pdf':r.get('has_pdf')} for i,r in enumerate(rows)]
     return jsonify(ok=True,sources=sources,retrieved=len(rows),gemini_calls=0,**stats)
 
@@ -1912,48 +1921,209 @@ def _clean_compare_text(v):
     x=re.sub(r'\n{3,}','\n\n',x)
     return _html.unescape(x).strip()
 
+def _comparison_card_excerpt(card):
+    if not isinstance(card, dict):
+        return ''
+    lines = []
+    for field, lbl in (
+        ('quick_meta', 'Quick Meta'),
+        ('keywords', 'Keywords'),
+        ('problem', 'Problem'),
+        ('approach', 'Approach'),
+        ('results', 'Results'),
+        ('limitations', 'Limitations'),
+    ):
+        val = str(card.get(field) or '').strip()
+        if val:
+            lines.append(f'{lbl}: {val[:1000]}')
+    return '\n'.join(lines)
+
+
+def _comparison_evidence_level(row):
+    if _comparison_card_excerpt(row.get('card')):
+        return 'research_card'
+    if str(row.get('abstract') or '').strip():
+        return 'abstract'
+    return 'metadata'
+
+
 def _comparison_sources(rows):
-    return [{'n':i+1,'key':r['key'],'paper_id':r['paper_id'],'title':r['title'],'year':r['year'],
-             'evidence':'abstract' if r.get('abstract') else 'metadata'} for i,r in enumerate(rows)]
+    return [
+        {
+            'n': i + 1,
+            'key': r['key'],
+            'paper_id': r['paper_id'],
+            'title': r['title'],
+            'year': r['year'],
+            'evidence': r.get('evidence') or ('abstract' if r.get('abstract') else 'metadata'),
+        }
+        for i, r in enumerate(rows)
+    ]
+
+
+def _serialize_comparison_response(cid, rec, version_num=None, cached=True):
+    versions = rec.get('versions') or []
+    if not versions:
+        return None
+    if version_num is None:
+        v_idx = len(versions) - 1
+    else:
+        try:
+            v_idx = max(0, min(len(versions) - 1, int(version_num) - 1))
+        except Exception:
+            v_idx = len(versions) - 1
+    v = versions[v_idx]
+    version_meta = [
+        {
+            'version': i + 1,
+            'created_at': ver.get('created_at', ''),
+            'model': ver.get('model', ''),
+            'provider': ver.get('provider', ''),
+            'evidence_mode': ver.get('evidence_mode', 'abstract'),
+        }
+        for i, ver in enumerate(versions)
+    ]
+    label = rec.get('label') or (v.get('result') or {}).get('label') or 'Paper comparison'
+    result = dict(v.get('result') or {})
+    if label:
+        result['label'] = label
+    return {
+        'ok': True,
+        'id': cid,
+        'label': label,
+        'cached': cached,
+        'version': v_idx + 1,
+        'version_count': len(versions),
+        'versions': version_meta,
+        'created_at': v.get('created_at', ''),
+        'evidence_mode': v.get('evidence_mode', 'abstract'),
+        'llm_provider': v.get('provider', ''),
+        'llm_model': v.get('model', ''),
+        'result': result,
+        'sources': v.get('sources') or [],
+        'gemini_calls': 0,
+    }
+
+
+def _cleanup_comparison_registry_refs(cid):
+    try:
+        reg = _json_read(PAPER_REGISTRY_FILE, {})
+        changed = False
+        for p in reg.values():
+            comps = ((p.get('analyses') or {}).get('comparisons')) if isinstance(p, dict) else None
+            if isinstance(comps, list) and cid in comps:
+                p['analyses']['comparisons'] = [x for x in comps if x != cid]
+                changed = True
+        if changed:
+            _json_write(PAPER_REGISTRY_FILE, reg)
+    except Exception:
+        pass
+
 
 @app.get('/library/comparisons')
 def comparison_history():
-    db=_json_read(COMPARISONS_FILE,{})
-    rows=[]
-    for cid,c in db.items():
-        versions=c.get('versions') or []
-        rows.append({'id':cid,'label':c.get('label') or 'Paper comparison','paper_count':len(c.get('paper_ids') or []),
-                     'updated_at':c.get('updated_at'),'version_count':len(versions),'latest_version':len(versions)})
-    rows.sort(key=lambda x:x.get('updated_at') or '',reverse=True)
-    return jsonify(ok=True,comparisons=rows)
+    db = _json_read(COMPARISONS_FILE, {})
+    rows = []
+    for cid, c in db.items():
+        versions = c.get('versions') or []
+        rows.append({
+            'id': cid,
+            'label': c.get('label') or 'Paper comparison',
+            'paper_count': len(c.get('paper_ids') or []),
+            'updated_at': c.get('updated_at'),
+            'version_count': len(versions),
+            'latest_version': len(versions),
+        })
+    rows.sort(key=lambda x: x.get('updated_at') or '', reverse=True)
+    return jsonify(ok=True, comparisons=rows)
+
 
 @app.post('/library/comparison-match')
 def comparison_match():
     """Check whether a selected paper set already has a saved comparison. Never calls the Primary LLM."""
-    data=request.get_json(silent=True) or {}; keys=list(dict.fromkeys(str(k) for k in (data.get('item_keys') or []) if str(k)))
-    if len(keys)<2 or len(keys)>5:return jsonify(ok=True,matched=False)
-    cache=_read_dashboard_cache(); reg=_sync_paper_registry(cache)
-    paper_ids=[]
-    # Derive identity directly from the cached Zotero item. The registry is history/storage,
-    # never an availability gate: duplicate identities or registry compaction must not hide a paper.
+    data = request.get_json(silent=True) or {}
+    keys = list(dict.fromkeys(str(k) for k in (data.get('item_keys') or []) if str(k)))
+    if len(keys) < 2 or len(keys) > 5:
+        return jsonify(ok=True, matched=False)
+    cache = _read_dashboard_cache()
+    _sync_paper_registry(cache)
+    paper_ids = []
     for key in keys:
-        row=(cache.get('items') or {}).get(key)
+        row = (cache.get('items') or {}).get(key)
         if not row:
-            return jsonify(ok=True,matched=False)
+            return jsonify(ok=True, matched=False)
         paper_ids.append(_paper_identity(row))
-    cid=_comparison_set_id(paper_ids); c=_json_read(COMPARISONS_FILE,{}).get(cid)
-    if not c or not (c.get('versions') or []):return jsonify(ok=True,matched=False,id=cid)
-    return jsonify(ok=True,matched=True,id=cid,label=c.get('label') or 'Paper comparison',version=len(c.get('versions') or []))
+    cid = _comparison_set_id(paper_ids)
+    c = _json_read(COMPARISONS_FILE, {}).get(cid)
+    if not c or not (c.get('versions') or []):
+        return jsonify(ok=True, matched=False, id=cid)
+    return jsonify(ok=True, matched=True, id=cid, label=c.get('label') or 'Paper comparison', version=len(c.get('versions') or []))
+
 
 @app.get('/library/comparison/<cid>')
 def comparison_get(cid):
-    c=_json_read(COMPARISONS_FILE,{}).get(cid)
-    if not c:return jsonify(ok=False,message='Comparison not found'),404
-    versions=c.get('versions') or []
-    if not versions:return jsonify(ok=False,message='Comparison has no saved result'),404
-    v=versions[-1]
-    return jsonify(ok=True,id=cid,label=c.get('label'),cached=True,version=len(versions),created_at=v.get('created_at'),
-                   result=v.get('result') or {},sources=v.get('sources') or [],gemini_calls=0)
+    c = _json_read(COMPARISONS_FILE, {}).get(cid)
+    if not c:
+        return jsonify(ok=False, message='Comparison not found'), 404
+    ver_arg = request.args.get('version')
+    payload = _serialize_comparison_response(cid, c, version_num=ver_arg, cached=True)
+    if not payload:
+        return jsonify(ok=False, message='Comparison has no saved result'), 404
+    return jsonify(payload)
+
+
+@app.patch('/library/comparison/<cid>')
+def comparison_rename(cid):
+    data = request.get_json(silent=True) or {}
+    new_label = re.sub(r'\s+', ' ', str(data.get('label') or data.get('title') or '')).strip()[:120]
+    if not new_label:
+        return jsonify(ok=False, message='Title is required'), 400
+    db = _json_read(COMPARISONS_FILE, {})
+    rec = db.get(cid)
+    if not rec:
+        return jsonify(ok=False, message='Comparison not found'), 404
+    rec['label'] = new_label
+    rec['updated_at'] = datetime.now().isoformat(timespec='seconds')
+    for ver in rec.get('versions') or []:
+        if isinstance(ver, dict) and isinstance(ver.get('result'), dict):
+            ver['result']['label'] = new_label
+    db[cid] = rec
+    _json_write(COMPARISONS_FILE, db)
+    return jsonify(ok=True, id=cid, label=new_label, message='Comparison renamed')
+
+
+@app.delete('/library/comparison/<cid>')
+def comparison_delete(cid):
+    db = _json_read(COMPARISONS_FILE, {})
+    if cid not in db:
+        return jsonify(ok=False, message='Comparison not found'), 404
+    db.pop(cid, None)
+    _json_write(COMPARISONS_FILE, db)
+    _cleanup_comparison_registry_refs(cid)
+    return jsonify(ok=True, id=cid, message='Comparison deleted')
+
+
+@app.delete('/library/comparison/<cid>/version/<int:version>')
+def comparison_delete_version(cid, version):
+    db = _json_read(COMPARISONS_FILE, {})
+    rec = db.get(cid)
+    if not rec:
+        return jsonify(ok=False, message='Comparison not found'), 404
+    versions = list(rec.get('versions') or [])
+    idx = int(version) - 1
+    if idx < 0 or idx >= len(versions):
+        return jsonify(ok=False, message='Version not found'), 404
+    versions.pop(idx)
+    if not versions:
+        db.pop(cid, None)
+        _json_write(COMPARISONS_FILE, db)
+        _cleanup_comparison_registry_refs(cid)
+        return jsonify(ok=True, id=cid, deleted_comparison=True, remaining_versions=0, message='Comparison deleted')
+    rec['versions'] = versions
+    rec['updated_at'] = datetime.now().isoformat(timespec='seconds')
+    db[cid] = rec
+    _json_write(COMPARISONS_FILE, db)
+    return jsonify(ok=True, id=cid, deleted_comparison=False, remaining_versions=len(versions), message=f'Deleted v{version}')
 
 
 def _roadmap_sources(papers):
@@ -1971,7 +2141,7 @@ def _roadmap_sources(papers):
     ]
 
 
-def _serialize_roadmap_response(rec, version_num=None, cached=True):
+def _serialize_roadmap_response(rec, version_num=None, cached=True, cache=None):
     versions = rec.get('versions') or []
     if not versions:
         return None
@@ -1985,7 +2155,23 @@ def _serialize_roadmap_response(rec, version_num=None, cached=True):
     v = versions[v_idx]
     sources = v.get('sources') or []
     result = ensure_roadmap_compat(v.get('result') or {}, sources)
-    milestones = rec.get('milestones') or []
+    # Apply canonical title from DB record if user renamed it.
+    if rec.get('title'):
+        result['title'] = rec['title']
+    raw_miles = rec.get('milestones') or []
+    try:
+        lib_cache = cache if isinstance(cache, dict) else _read_dashboard_cache()
+        items_map = (lib_cache.get('items') or {}) if isinstance(lib_cache, dict) else {}
+        lib_dois = {str(r.get('doi') or '').strip().lower() for r in items_map.values() if r.get('doi')}
+        lib_titles = {str(r.get('title') or '').strip() for r in items_map.values() if r.get('title')}
+        milestones = _openalex_deduplicate_milestones(
+            raw_miles,
+            library_dois=lib_dois,
+            library_titles=lib_titles,
+            seed_count=len(rec.get('paper_keys') or []) or None,
+        )
+    except Exception:
+        milestones = _openalex_deduplicate_milestones(raw_miles, seed_count=len(rec.get('paper_keys') or []) or None)
     version_meta = [
         {
             'version': i + 1,
@@ -1999,7 +2185,7 @@ def _serialize_roadmap_response(rec, version_num=None, cached=True):
         'ok': True,
         'id': rec['id'],
         'scope_key': rec.get('scope_key', ''),
-        'title': result.get('title') or rec.get('title') or 'Research Roadmap',
+        'title': rec.get('title') or result.get('title') or 'Research Roadmap',
         'paper_keys': rec.get('paper_keys') or [],
         'cached': cached,
         'version': v_idx + 1,
@@ -2047,7 +2233,7 @@ def roadmap_create():
     rid = compute_roadmap_id(paper_keys, scope_key=scope_key)
     existing = get_roadmap(rid)
     if existing and existing.get('versions') and not force:
-        payload = _serialize_roadmap_response(existing, cached=True)
+        payload = _serialize_roadmap_response(existing, cached=True, cache=cache)
         return jsonify(payload)
 
     scope_label = custom_title
@@ -2063,8 +2249,16 @@ def roadmap_create():
         scope_label = _find_col_name(cache.get('tree') or [])
     fallback_title = custom_title or scope_label or 'Research Roadmap'
     lang = read_settings().get('output_language', 'english')
-    try:
-        prompt = build_roadmap_prompt(papers, scope_label=fallback_title, output_language=lang)
+
+    def _run_roadmap(progress):
+        progress('cohesion', f'Analyzing cohesion across {len(papers)} papers...')
+        cohesion_hint = None
+        try:
+            cohesion_hint = compute_pairwise_cohesion(paper_keys)
+        except Exception:
+            cohesion_hint = None
+        progress('synthesizing', f'Synthesizing roadmap ({len(papers)} papers)...')
+        prompt = build_roadmap_prompt(papers, scope_label=fallback_title, output_language=lang, cohesion_hint=cohesion_hint)
         raw_out, used_side, used_model = _llm_router().generate_for_task('roadmap', prompt, expect_json=True)
         result = parse_and_validate_roadmap(raw_out, papers, fallback_title=fallback_title)
         sources = _roadmap_sources(papers)
@@ -2078,7 +2272,17 @@ def roadmap_create():
         }
         save_roadmap_version(rid, scope_key, result.get('title') or fallback_title, paper_keys, entry)
         rec = get_roadmap(rid)
-        return jsonify(_serialize_roadmap_response(rec, cached=False))
+        return _serialize_roadmap_response(rec, cached=False, cache=cache)
+
+    try:
+        payload = _task_queue.track_job(
+            'roadmap',
+            f'Roadmap: {fallback_title[:48]} ({len(papers)} papers)',
+            _run_roadmap,
+            meta={'roadmap_id': rid, 'paper_count': len(papers)},
+            result_summary=lambda p: f"Roadmap v{p.get('version', 1)} ({len(p.get('sources') or [])} papers)",
+        )
+        return jsonify(payload)
     except Exception as exc:
         try:
             with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
@@ -2100,12 +2304,40 @@ def roadmap_get(rid):
     return jsonify(payload)
 
 
+@app.patch('/library/roadmap/<rid>')
+def roadmap_rename(rid):
+    data = request.get_json(silent=True) or {}
+    new_title = re.sub(r'\s+', ' ', str(data.get('title') or data.get('label') or '')).strip()[:120]
+    if not new_title:
+        return jsonify(ok=False, message='Title is required'), 400
+    rec = rename_roadmap(rid, new_title)
+    if not rec:
+        return jsonify(ok=False, message='Roadmap not found'), 404
+    return jsonify(ok=True, id=rid, title=rec['title'], message='Roadmap renamed')
+
+
 @app.delete('/library/roadmap/<rid>')
 def roadmap_delete(rid):
     ok = delete_roadmap(rid)
     if not ok:
         return jsonify(ok=False, message='Roadmap not found'), 404
     return jsonify(ok=True, id=rid, message='Roadmap deleted')
+
+
+@app.delete('/library/roadmap/<rid>/version/<int:version>')
+def roadmap_delete_version(rid, version):
+    res = delete_roadmap_version(rid, version)
+    if res is None:
+        return jsonify(ok=False, message='Roadmap not found'), 404
+    if res.get('error'):
+        return jsonify(ok=False, message=res['error']), 404
+    return jsonify(
+        ok=True,
+        id=rid,
+        deleted_roadmap=bool(res.get('deleted_roadmap')),
+        remaining_versions=int(res.get('remaining_versions') or 0),
+        message='Roadmap deleted' if res.get('deleted_roadmap') else f'Deleted v{version}',
+    )
 
 
 @app.post('/library/roadmap/<rid>/milestones')
@@ -2120,13 +2352,13 @@ def roadmap_milestones_scan(rid):
         cache = _read_dashboard_cache()
         found = scan_roadmap_milestones(rec, cache, min_overlap=min_overlap, limit=limit)
         rec = get_roadmap(rid)
-        payload = _serialize_roadmap_response(rec, cached=True) or {}
+        payload = _serialize_roadmap_response(rec, cached=True, cache=cache) or {}
         return jsonify(
             ok=True,
             id=rid,
-            milestones=found,
+            milestones=payload.get('milestones', found),
             markdown=payload.get('markdown', ''),
-            message=f'Found {len(found)} missing milestone(s)',
+            message=f'Found {len(payload.get("milestones", found))} missing milestone(s)',
         )
     except Exception as exc:
         try:
@@ -2135,6 +2367,7 @@ def roadmap_milestones_scan(rid):
         except Exception:
             pass
         return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}'), 500
+
 
 @app.post("/knowledge/ask")
 def knowledge_ask():
@@ -2157,7 +2390,7 @@ def knowledge_ask():
             vec_scores={}
         rows,stats=knowledge_retrieve(work_cache,question,limit=top_k,collection_key=collection_key,include_subcollections=include_subcollections,vector_scores=vec_scores)
         if not rows:return jsonify(ok=True,answer="I could not find sufficiently relevant title/abstract evidence in the selected library scope.",sources=[],retrieved=0,gemini_calls=0,**stats)
-        # Explicit author-only lookups are structured Zotero metadata queries. Do not ask the LLM to re-judge authorship.
+        # Explicit author-only lookups are structured metadata queries. Do not ask the LLM to re-judge authorship.
         if stats.get('structured_only') and stats.get('author_filter'):
             def _anames(r):
                 return [str(a.get('name') or ' '.join(x for x in (a.get('first',''),a.get('last','')) if x)).strip() for a in (r.get('authors') or []) if isinstance(a,dict)]
@@ -2170,7 +2403,7 @@ def knowledge_ask():
             else: answer=f"I found **{len(rows)}** paper(s) by {who} in the current library scope using author metadata:\n\n"+'\n'.join(lines)
             sources=[{"n":i+1,"key":r.get("key"),"title":r.get("title"),"year":r.get("year"),"evidence":"author metadata","relevance":100,"has_pdf":r.get("has_pdf"),"authors":r.get('authors') or []} for i,r in enumerate(rows)]
             return jsonify(ok=True,answer=answer,sources=sources,retrieved=len(rows),gemini_calls=0,**stats)
-        # Conversation memory is deliberately compact: prior Q/A excerpts + cited keys/titles only. No old abstracts are resent.
+        # Conversation memory is deliberately compact: prior Q/A excerpts + cited keys/titles only.
         db=_knowledge_sessions_read(); sid=str(data.get('session_id') or '').strip(); session=db.get(sid)
         if not session:
             sid,session=_new_knowledge_session(question); db[sid]=session
@@ -2192,70 +2425,175 @@ def knowledge_ask():
         except Exception:pass
         return jsonify(ok=False,error=f"{type(exc).__name__}: {exc}"),500
 
+
 @app.post('/library/compare')
 def library_compare():
-    data=request.get_json(silent=True) or {}; keys=list(dict.fromkeys(str(k) for k in (data.get('item_keys') or []) if str(k)))
-    force=bool(data.get('force',False))
-    if len(keys)<2 or len(keys)>5:return jsonify(ok=False,message='Select 2 to 5 papers'),400
-    cache=_read_dashboard_cache(); reg=_sync_paper_registry(cache); rows=[]; missing=[]
-    # Compare availability is intentionally minimal: a Library item only needs to exist in the
-    # dashboard cache. PDF and Research Card are NOT requirements. Abstract is preferred, with
-    # title/year/DOI metadata as the fallback evidence level.
+    data = request.get_json(silent=True) or {}
+    keys = list(dict.fromkeys(str(k) for k in (data.get('item_keys') or []) if str(k)))
+    force = bool(data.get('force', False))
+    if len(keys) < 2 or len(keys) > 5:
+        return jsonify(ok=False, message='Select 2 to 5 papers'), 400
+    cache = _read_dashboard_cache()
+    reg = _sync_paper_registry(cache)
+    rows = []
+    missing = []
     for key in keys:
-        r=(cache.get('items') or {}).get(key)
+        r = (cache.get('items') or {}).get(key)
         if not r:
-            missing.append(key); continue
+            missing.append(key)
+            continue
+        card_ex = _comparison_card_excerpt(r.get('card'))
+        ev = 'research_card' if card_ex else ('abstract' if str(r.get('abstract') or '').strip() else 'metadata')
         rows.append({
-            'key':key,
-            'paper_id':_paper_identity(r),
-            'title':r.get('title','Untitled'),
-            'year':r.get('year',''),
-            'abstract':str(r.get('abstract') or '')[:5000],
-            'doi':r.get('doi',''),
-            'has_pdf':bool(r.get('has_pdf')),
-            'has_card':bool(r.get('card')),
-            'evidence':'abstract' if str(r.get('abstract') or '').strip() else 'metadata'
+            'key': key,
+            'paper_id': _paper_identity(r),
+            'title': r.get('title', 'Untitled'),
+            'year': r.get('year', ''),
+            'doi': r.get('doi', ''),
+            'has_pdf': bool(r.get('has_pdf')),
+            'has_card': bool(card_ex),
+            'evidence': ev,
+            'research_card': card_ex if card_ex else '',
+            'abstract': '' if card_ex else str(r.get('abstract') or '')[:5000],
         })
-    if len(rows)<2:
-        return jsonify(ok=False,message=f'Only {len(rows)} of {len(keys)} selected papers are available in the Library cache',
-                       selected=len(keys),available=len(rows),missing_keys=missing,can_sync=True),409
-    cid=_comparison_set_id([r['paper_id'] for r in rows]); db=_json_read(COMPARISONS_FILE,{})
-    existing=db.get(cid)
+    if len(rows) < 2:
+        return jsonify(
+            ok=False,
+            message=f'Only {len(rows)} of {len(keys)} selected papers are available in the Library cache',
+            selected=len(keys),
+            available=len(rows),
+            missing_keys=missing,
+            can_sync=True,
+        ), 409
+    cid = _comparison_set_id([r['paper_id'] for r in rows])
+    db = _json_read(COMPARISONS_FILE, {})
+    existing = db.get(cid)
     if existing and existing.get('versions') and not force:
-        v=existing['versions'][-1]
-        return jsonify(ok=True,id=cid,label=existing.get('label'),cached=True,version=len(existing['versions']),result=v.get('result') or {},sources=v.get('sources') or [],gemini_calls=0)
-    lang=read_settings().get('output_language','english')
-    schema={"label":"3-8 word memorable topic label","overview":"2-4 sentence synthesis","dimensions":[{"name":"Research question","values":["one value per paper"]}],"methods":["one concise paragraph per paper"],"results":["one concise paragraph per paper"],"limitations":["one concise paragraph per paper"],"takeaway":"short practical takeaway"}
-    instruction="""Compare the supplied papers using ONLY title, year, DOI, and abstract. Never use or imply PDF/full-text evidence. Return JSON ONLY matching the supplied schema. The label must be a short memorable description of WHAT is being compared, never a date, folder name, or concatenation of titles. Keep prose compact. Do not emit Markdown headings, Markdown tables, HTML, <br>, horizontal rules, or raw LaTeX delimiters. Preserve ordinary scientific symbols such as %, <, >, ±, Greek letters, superscripts where possible. If evidence is absent say "Not stated in abstract". dimensions must contain these names in order: Research question, Data / population, Method, Reported findings, Strengths, Abstract-visible limitations, Best use. Each dimensions.values array must have exactly one string per paper in input order."""
-    prompt=instruction+'\nOutput language: '+str(lang)+'\nSCHEMA='+json.dumps(schema,ensure_ascii=False)+'\nPAPERS='+json.dumps(rows,ensure_ascii=False)
-    raw_out,used_side,used_model=_llm_router().generate_for_task('comparison',prompt,expect_json=True)
-    raw=(raw_out or '').strip().replace('```json','').replace('```','').strip()
-    try: result=json.loads(raw)
-    except Exception: result={'label':'Focused paper comparison','overview':_clean_compare_text(raw),'dimensions':[],'methods':[],'results':[],'limitations':[],'takeaway':''}
-    # sanitize all user-visible strings
-    def clean(x):
-        if isinstance(x,str):return _clean_compare_text(x)
-        if isinstance(x,list):return [clean(v) for v in x]
-        if isinstance(x,dict):return {k:clean(v) for k,v in x.items()}
-        return x
-    result=clean(result); label=(result.get('label') or 'Focused paper comparison')[:100]; sources=_comparison_sources(rows)
-    now=datetime.now().isoformat(timespec='seconds'); rec=existing or {'id':cid,'paper_ids':sorted(r['paper_id'] for r in rows),'versions':[]}
-    rec['label']=label; rec['updated_at']=now; rec['versions'].append({'created_at':now,'model':used_model,'evidence_mode':'abstract','result':result,'sources':sources})
-    db[cid]=rec; _json_write(COMPARISONS_FILE,db)
-    for r in rows:
-        p=reg.get(r['paper_id'])
-        if not p:
-            # Defensive fallback; comparison itself must never fail merely because registry
-            # bookkeeping is stale or compacted.
-            p={'paper_id':r['paper_id'],'zotero_key':r['key'],'title':r['title'],'year':r['year'],
-               'doi':_norm_doi(r.get('doi')),'has_pdf':bool(r.get('has_pdf')),
-               'has_card':bool(r.get('has_card')),'collection_keys':[],'analyses':{},
-               'updated_at':datetime.now().isoformat(timespec='seconds')}
-            reg[r['paper_id']]=p
-        p.setdefault('analyses',{}).setdefault('comparisons',[])
-        if cid not in p['analyses']['comparisons']:p['analyses']['comparisons'].append(cid)
-    _json_write(PAPER_REGISTRY_FILE,reg)
-    return jsonify(ok=True,id=cid,label=label,cached=False,version=len(rec['versions']),result=result,sources=sources,gemini_calls=(1 if used_side=='online' else 0),llm_provider=used_side,llm_model=used_model)
+        return jsonify(_serialize_comparison_response(cid, existing, cached=True))
+
+    card_count = sum(1 for r in rows if r['evidence'] == 'research_card')
+    if card_count == len(rows):
+        evidence_mode = 'research_card'
+    elif card_count > 0:
+        evidence_mode = 'mixed'
+    elif any(r['evidence'] == 'abstract' for r in rows):
+        evidence_mode = 'abstract'
+    else:
+        evidence_mode = 'metadata'
+
+    lang = read_settings().get('output_language', 'english')
+    schema = {
+        'label': '3-8 word memorable topic label',
+        'overview': '2-4 sentence synthesis',
+        'dimensions': [{'name': 'Research question', 'values': ['one value per paper']}],
+        'methods': ['one concise paragraph per paper'],
+        'results': ['one concise paragraph per paper'],
+        'limitations': ['one concise paragraph per paper'],
+        'takeaway': 'short practical takeaway',
+    }
+    instruction = (
+        'Compare the supplied papers using ONLY the provided evidence for each paper '
+        '(preferring structured Research Card excerpts when present, falling back to Abstract or Metadata-only). '
+        'Respect each paper\'s stated evidence field and never imply full-text reading for Abstract or Metadata-only papers. '
+        'Return JSON ONLY matching the supplied schema. '
+        'The label must be a short memorable description of WHAT is being compared, never a date, folder name, or concatenation of titles. '
+        'Keep prose compact. Do not emit Markdown headings, Markdown tables, HTML, <br>, horizontal rules, or raw LaTeX delimiters. '
+        'Preserve ordinary scientific symbols such as %, <, >, ±, Greek letters, superscripts where possible. '
+        'If evidence is absent say "Not stated in supplied evidence". '
+        'dimensions must contain these names in order: Research question, Data / population, Method, Reported findings, Strengths, Limitations, Best use. '
+        'Each dimensions.values array must have exactly one string per paper in input order.'
+    )
+
+    def _run_comparison(progress):
+        progress('comparing', f'Comparing {len(rows)} papers ({evidence_mode.replace("_", " ")})...')
+        prompt = (
+            instruction
+            + '\nOutput language: ' + str(lang)
+            + '\nSCHEMA=' + json.dumps(schema, ensure_ascii=False)
+            + '\nPAPERS=' + json.dumps(rows, ensure_ascii=False)
+        )
+        raw_out, used_side, used_model = _llm_router().generate_for_task('comparison', prompt, expect_json=True)
+        raw = (raw_out or '').strip().replace('```json', '').replace('```', '').strip()
+        try:
+            result = json.loads(raw)
+        except Exception:
+            result = {
+                'label': 'Focused paper comparison',
+                'overview': _clean_compare_text(raw),
+                'dimensions': [],
+                'methods': [],
+                'results': [],
+                'limitations': [],
+                'takeaway': '',
+            }
+
+        def clean(x):
+            if isinstance(x, str):
+                return _clean_compare_text(x)
+            if isinstance(x, list):
+                return [clean(v) for v in x]
+            if isinstance(x, dict):
+                return {k: clean(v) for k, v in x.items()}
+            return x
+
+        result = clean(result)
+        label = (result.get('label') or 'Focused paper comparison')[:100]
+        sources = _comparison_sources(rows)
+        now = datetime.now().isoformat(timespec='seconds')
+        rec = existing or {'id': cid, 'paper_ids': sorted(r['paper_id'] for r in rows), 'versions': []}
+        rec['label'] = label
+        rec['updated_at'] = now
+        rec['versions'].append({
+            'created_at': now,
+            'provider': used_side,
+            'model': used_model,
+            'evidence_mode': evidence_mode,
+            'result': result,
+            'sources': sources,
+        })
+        db_latest = _json_read(COMPARISONS_FILE, {})
+        db_latest[cid] = rec
+        _json_write(COMPARISONS_FILE, db_latest)
+        for r in rows:
+            p = reg.get(r['paper_id'])
+            if not p:
+                p = {
+                    'paper_id': r['paper_id'],
+                    'zotero_key': r['key'],
+                    'title': r['title'],
+                    'year': r['year'],
+                    'doi': _norm_doi(r.get('doi')),
+                    'has_pdf': bool(r.get('has_pdf')),
+                    'has_card': bool(r.get('has_card')),
+                    'collection_keys': [],
+                    'analyses': {},
+                    'updated_at': now,
+                }
+                reg[r['paper_id']] = p
+            p.setdefault('analyses', {}).setdefault('comparisons', [])
+            if cid not in p['analyses']['comparisons']:
+                p['analyses']['comparisons'].append(cid)
+        _json_write(PAPER_REGISTRY_FILE, reg)
+        payload = _serialize_comparison_response(cid, rec, cached=False)
+        payload['gemini_calls'] = 1 if used_side == 'online' else 0
+        return payload
+
+    try:
+        payload = _task_queue.track_job(
+            'comparison',
+            f'Comparison ({len(rows)} papers)',
+            _run_comparison,
+            meta={'comparison_id': cid, 'paper_count': len(rows)},
+            result_summary=lambda p: f"Comparison v{p.get('version', 1)} ({len(p.get('sources') or [])} papers)",
+        )
+        return jsonify(payload)
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nCOMPARISON ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, error=f'{type(exc).__name__}: {exc}', message=f'Comparison failed: {exc}'), 500
 
 @app.get("/status")
 def status():
@@ -4664,7 +5002,7 @@ def _startup_self_check():
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/comparison/<cid>','/library/comparison/<cid>/version/<int:version>','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/version/<int:version>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:
