@@ -765,12 +765,334 @@ def run():
             assert captured_payloads[0][1]["options"]["num_ctx"] == 32768
             assert captured_payloads[1][1]["options"]["num_ctx"] == 32768
 
+            # 21. Per-task LLM routing persistence, single-side clamping, routing_mode, and silent failover.
+            from unittest.mock import patch
+            from core.llm_provider import TASK_ROUTING_DEFAULTS
+
+            r_primary = tmp_path / "rt_llm.json"
+            r_local = tmp_path / "rt_local.json"
+            rt_router = LLMRouter(r_primary, r_local, tmp_path)
+            custom_map = dict(TASK_ROUTING_DEFAULTS)
+            custom_map["research_card"] = "local"
+            custom_map["watch_planner"] = "online"
+            rt_state = rt_router.save_models(
+                online_data={"provider": "gemini", "model": "gemini-4-hydrogen", "api_key_env": "TEST_KEY_4A"},
+                local_data={"provider": "ollama", "model": "qwen2.5:14b", "enabled": True},
+                task_routing=custom_map,
+            )
+            assert rt_state["task_routing"]["research_card"] == "local"
+            assert rt_state["task_routing"]["watch_planner"] == "online"
+            assert rt_router.routing_mode(True, True) == "custom"
+            assert rt_router.routing_mode(True, False) == "online_only"
+            assert rt_router.routing_mode(False, True) == "local_only"
+            assert rt_router.effective_task_routing(True, False)["research_card"] == "online"
+            assert rt_router.effective_task_routing(False, True)["watch_planner"] == "local"
+
+            # Temporarily disabling local must preserve saved task_routing choices.
+            rt_router2 = LLMRouter(r_primary, r_local, tmp_path)
+            rt_router2.save_models(
+                online_data={"provider": "gemini", "model": "gemini-4-hydrogen"},
+                local_data={"provider": "ollama", "model": "", "enabled": False},
+            )
+            rt_router3 = LLMRouter(r_primary, r_local, tmp_path)
+            assert rt_router3.get_task_routing()["research_card"] == "local"
+            assert rt_router3.get_task_routing()["watch_planner"] == "online"
+
+            # Re-enable both and verify hybrid default detection + silent runtime failover.
+            rt_router3.save_models(
+                online_data={"provider": "gemini", "model": "gemini-4-hydrogen"},
+                local_data={"provider": "ollama", "model": "qwen2.5:14b", "enabled": True},
+                task_routing=dict(TASK_ROUTING_DEFAULTS),
+            )
+            assert rt_router3.routing_mode(True, True) == "hybrid"
+
+            def _fail_online(*a, **kw):
+                raise RuntimeError("online boom")
+
+            def _ok_local(prompt, timeout=None):
+                return "local-fallback-ok"
+
+            rt_router3.primary.generate = _fail_online
+            rt_router3.local.generate_text = _ok_local
+            txt, used_side, _used_model = rt_router3.generate_for_task("research_card", "hello")
+            assert txt == "local-fallback-ok" and used_side == "local"
+
+            def _fail_local(*a, **kw):
+                raise RuntimeError("local boom")
+
+            rt_router3.local.generate_text = _fail_local
+            both_failed = False
+            try:
+                rt_router3.generate_for_task("research_card", "hello")
+            except RuntimeError:
+                both_failed = True
+            assert both_failed, "generate_for_task must raise when both sides fail"
+
+            # 22. PMC ID conversion, AWS S3 version discovery, fail-fast Europe PMC fallback, JATS XML & PMCID CRUD.
+            from core.pdf_resolver import (
+                PMC_S3_BUCKET,
+                fetch_pmc_fulltext_xml,
+                oa_candidates,
+                parse_jats_xml_to_text,
+                pmc_aws_discover,
+                resolve_pmcid,
+            )
+
+            def _mock_idconv(url, timeout=10, headers=None):
+                if "idconv" in url:
+                    return {"records": [{"pmcid": "PMC9876543"}]}
+                return {}
+
+            assert resolve_pmcid({"pmid": "12345678"}, http_json=_mock_idconv) == "PMC9876543"
+
+            def _mock_epmc_id(url, timeout=10, headers=None):
+                if "idconv" in url:
+                    raise RuntimeError("idconv down")
+                if "europepmc" in url:
+                    return {"resultList": {"result": [{"pmcid": "PMC1122334"}]}}
+                return {}
+
+            assert resolve_pmcid({"doi": "10.1000/pmc-epmc"}, http_json=_mock_epmc_id) == "PMC1122334"
+
+            s3_listing = (
+                b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                b'<Contents><Key>PMC9876543.1/PMC9876543.1.pdf</Key></Contents>'
+                b'<Contents><Key>PMC9876543.1/PMC9876543.1.xml</Key></Contents>'
+                b'<Contents><Key>PMC9876543.2/PMC9876543.2.pdf</Key></Contents>'
+                b'<Contents><Key>PMC9876543.2/PMC9876543.2.xml</Key></Contents>'
+                b'<Contents><Key>PMC9876543.2/supp_table.pdf</Key></Contents>'
+                b'</ListBucketResult>'
+            )
+            disc = pmc_aws_discover("PMC9876543", http_bytes=lambda u, **kw: s3_listing)
+            assert disc["version"] == 2
+            assert disc["pdf_urls"][0] == f"{PMC_S3_BUCKET}/PMC9876543.2/PMC9876543.2.pdf"
+            assert disc["xml_urls"][0] == f"{PMC_S3_BUCKET}/PMC9876543.2/PMC9876543.2.xml"
+
+            def _s3_fail(u, **kw):
+                raise RuntimeError("404 not found")
+
+            oa_list = oa_candidates(
+                {"title": "PMC Paper"},
+                pmcid="PMC9876543",
+                http_json=lambda u, **kw: {},
+                http_bytes=_s3_fail,
+            )
+            assert oa_list[0]["source"] == "Europe PMC"
+            assert "PMC9876543/fullTextPDF" in oa_list[0]["url"]
+
+            sample_jats = (
+                b'<article><front><article-meta>'
+                b'<title-group><article-title>Sample JATS Title</article-title></title-group>'
+                b'<abstract><p>' + (b"Abstract sentence with evidence. " * 20) + b'</p></abstract>'
+                b'</article-meta></front><body><sec><title>Methods</title>'
+                b'<p>' + (b"Detailed methods paragraph describing the assay. " * 20) + b'</p>'
+                b'</sec></body></article>'
+            )
+            jats_txt = parse_jats_xml_to_text(sample_jats)
+            assert "Sample JATS Title" in jats_txt and "Methods" in jats_txt and len(jats_txt) >= 1000
+            xml_txt, xml_src = fetch_pmc_fulltext_xml(
+                "PMC9876543",
+                http_bytes=lambda u, **kw: s3_listing if "list-type=2" in u else sample_jats,
+            )
+            assert xml_src == "PMC AWS S3 XML" and len(xml_txt) >= 1000
+
+            pmc_item, _ = lib.add_item(
+                {"title": "PMC Stored Paper", "year": "2026", "pmcid": "PMC9876543"},
+                collection_keys=[inbox_key],
+            )
+            assert pmc_item["pmcid"] == "PMC9876543"
+            assert pmc_item["pmc_url"] == "https://pmc.ncbi.nlm.nih.gov/articles/PMC9876543/"
+            cache_pmc = lib.build_cache_payload()
+            assert cache_pmc["items"][pmc_item["key"]]["pmcid"] == "PMC9876543"
+            assert cache_pmc["items"][pmc_item["key"]]["pmc_url"].endswith("/PMC9876543/")
+
+            # 23. Local Ollama embeddings (/api/embed + /api/embeddings fallback), Card/Notes indexing, and Hybrid RRF.
+            from core.embeddings import build_paper_index_text, sync_cache_index
+            from core.knowledge_service import build_prompt as k_build_prompt, retrieve as k_retrieve
+
+            emb_cfg_path = tmp_path / "local_llm_emb.json"
+            emb_client = LocalLLM(emb_cfg_path)
+            emb_client.save_config({"provider": "ollama", "model": "qwen2.5:14b", "embedding_model": "bge-m3", "enabled": True})
+            assert LocalLLM(emb_cfg_path).public_config()["embedding_model"] == "bge-m3"
+
+            emb_calls = []
+
+            def _mock_embed_v1(path, payload=None, method="POST", timeout=None):
+                emb_calls.append(path)
+                return {"embeddings": [[3.0, 4.0]]}
+
+            emb_client._request = _mock_embed_v1
+            vec1 = emb_client.embed_text("hello")
+            assert abs(vec1[0] - 0.6) < 1e-6 and abs(vec1[1] - 0.8) < 1e-6
+            assert emb_calls == ["/api/embed"]
+
+            def _mock_embed_legacy(path, payload=None, method="POST", timeout=None):
+                if path == "/api/embed":
+                    raise RuntimeError("not found")
+                return {"embedding": [0.0, 5.0]}
+
+            emb_client._request = _mock_embed_legacy
+            vec2 = emb_client.embed_text("hello")
+            assert abs(vec2[0]) < 1e-6 and abs(vec2[1] - 1.0) < 1e-6
+
+            card_item = {
+                "key": "RC_1",
+                "title": "Alpha Paper",
+                "year": "2026",
+                "authors": [{"name": "Ada Lovelace"}],
+                "abstract": "Abstract about computing.",
+                "tags": [{"tag": "core"}],
+                "user_notes": "Great baseline for my thesis.",
+                "card": {
+                    "keywords": "graph neural net",
+                    "problem": "Protein folding energy bottleneck",
+                    "approach": "Equivariant message passing",
+                    "results": "Lower RMSD on benchmark",
+                    "limitations": "Slow on long sequences",
+                    "evidence_level": "full_text",
+                },
+            }
+            idx_text = build_paper_index_text(card_item)
+            assert "Protein folding energy bottleneck" in idx_text
+            assert "Great baseline for my thesis." in idx_text
+
+            fake_cache = {"items": {"RC_1": card_item}, "tree": []}
+            with patch("core.embeddings._resolve_embedder", return_value=(None, None)):
+                st_bm25 = sync_cache_index(fake_cache, db_path=db_path)
+            assert st_bm25["backend"] == "bm25_only"
+
+            with patch("core.embeddings._resolve_embedder", return_value=("ollama:bge-m3", lambda t: [1.0, 0.0])):
+                st_first = sync_cache_index(fake_cache, db_path=db_path)
+                st_second = sync_cache_index(fake_cache, db_path=db_path)
+            assert st_first["indexed"] == 1 and st_second["unchanged"] == 1 and st_second["indexed"] == 0
+
+            # Hybrid RRF must recall RC_1 even with zero lexical overlap against the query.
+            rows_rrf, stats_rrf = k_retrieve(
+                fake_cache,
+                "completely unrelated crosslingual query",
+                limit=5,
+                vector_scores={"RC_1": 0.88},
+            )
+            assert stats_rrf["retrieval_mode"] == "hybrid_rrf"
+            assert rows_rrf and rows_rrf[0]["key"] == "RC_1"
+            assert rows_rrf[0]["evidence"] == "research_card"
+            kp = k_build_prompt("question", rows_rrf, "english")
+            assert "Evidence level: Research Card" in kp and "Protein folding energy bottleneck" in kp
+
+            # 24. Search adapters (Crossref year/foundational, S2 header, OpenAlex citations & missing milestones).
+            import io
+            import urllib.request
+            from sources import crossref as cr_mod
+            from sources import openalex as oa_mod
+            from sources import semantic_scholar as s2_mod
+
+            cr_urls = []
+
+            class _FakeResp:
+                def __init__(self, body):
+                    self._raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+
+                def read(self, *_a):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            def _mock_cr_open(req, timeout=20):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                cr_urls.append(u)
+                return _FakeResp({"message": {"items": [{"title": ["Milestone"], "DOI": "10.1/m", "is-referenced-by-count": 500, "issued": {"date-parts": [[2022]]}}]}})
+
+            with patch.object(urllib.request, "urlopen", side_effect=_mock_cr_open):
+                cr_rows = cr_mod.search("attention year:2021-2023", max_results=5, sort_mode="foundational")
+            assert cr_rows and cr_rows[0]["cited_by_count"] == 500
+            assert "from-pub-date%3A2021-01-01" in cr_urls[0] or "from-pub-date:2021-01-01" in cr_urls[0]
+            assert "sort=is-referenced-by-count" in cr_urls[0]
+
+            s2_seen = {}
+
+            def _mock_s2_open(req, timeout=20):
+                s2_seen["url"] = req.full_url if hasattr(req, "full_url") else str(req)
+                hdrs = {k.lower(): v for k, v in req.header_items()}
+                s2_seen["hdr"] = hdrs.get("x-api-key", "")
+                return _FakeResp({"data": [{"paperId": "p1", "title": "S2 Paper", "year": 2022, "citationCount": 120, "externalIds": {"DOI": "10.1/s2"}}]})
+
+            prev_s2_env = os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+            os.environ["SEMANTIC_SCHOLAR_API_KEY"] = "test-s2-k1"
+            try:
+                with patch.object(urllib.request, "urlopen", side_effect=_mock_s2_open):
+                    s2_rows = s2_mod.search("agents", max_results=5, sort_mode="foundational")
+            finally:
+                if prev_s2_env is None:
+                    os.environ.pop("SEMANTIC_SCHOLAR_API_KEY", None)
+                else:
+                    os.environ["SEMANTIC_SCHOLAR_API_KEY"] = prev_s2_env
+            assert s2_seen["hdr"] == "test-s2-k1"
+            assert s2_rows and s2_rows[0]["cited_by_count"] == 120
+
+            oa_calls = []
+
+            def _mock_oa_get(path, params=None):
+                oa_calls.append((path, dict(params or {})))
+                if path.startswith("/works/https://doi.org/"):
+                    doi_tail = path.split("doi.org/")[-1]
+                    if "seed1" in doi_tail:
+                        return {
+                            "id": "https://openalex.org/W1",
+                            "display_name": "Seed 1",
+                            "publication_year": 2024,
+                            "cited_by_count": 50,
+                            "referenced_works": ["https://openalex.org/W99", "https://openalex.org/W100"],
+                        }
+                    return {
+                        "id": "https://openalex.org/W2",
+                        "display_name": "Seed 2",
+                        "publication_year": 2025,
+                        "cited_by_count": 30,
+                        "referenced_works": ["https://openalex.org/W99"],
+                    }
+                filt = (params or {}).get("filter", "")
+                if "openalex:" in filt:
+                    wanted = {tok.strip() for tok in filt.split("openalex:", 1)[1].split("|") if tok.strip()}
+                    pool = [
+                        {"id": "https://openalex.org/W99", "display_name": "Foundational Ref", "publication_year": 2017, "doi": "https://doi.org/10.1/w99", "cited_by_count": 9000, "authorships": [], "primary_location": {}},
+                        {"id": "https://openalex.org/W100", "display_name": "Secondary Ref", "publication_year": 2019, "doi": "https://doi.org/10.1/w100", "cited_by_count": 200, "authorships": [], "primary_location": {}},
+                    ]
+                    return {"results": [w for w in pool if w["id"].rsplit("/", 1)[-1] in wanted]}
+                if "cites:" in filt:
+                    return {
+                        "results": [
+                            {"id": "https://openalex.org/W200", "display_name": "Citing Paper", "publication_year": 2026, "doi": "https://doi.org/10.1/w200", "cited_by_count": 12, "authorships": [], "primary_location": {}},
+                        ]
+                    }
+                return {"results": []}
+
+            with patch.object(oa_mod, "_get", side_effect=_mock_oa_get):
+                oa_found = oa_mod.search("transformer", max_results=5, sort_mode="foundational")
+                oa_revs = oa_mod.search("transformer", max_results=5, sort_mode="reviews")
+            assert any(p[1].get("sort") == "cited_by_count:desc" for p in oa_calls)
+            assert any("type:review" in str(p[1].get("filter", "")) for p in oa_calls)
+
+            cit_res = oa_mod.fetch_citations({"doi": "10.1/seed1"}, sort="citations", limit=10, http_get=_mock_oa_get)
+            assert cit_res["resolved"] and len(cit_res["references"]) == 2 and cit_res["references"][0]["cited_by_count"] == 9000
+            assert len(cit_res["cited_by"]) == 1 and cit_res["cited_by"][0]["title"] == "Citing Paper"
+
+            milestones = oa_mod.find_missing_milestones(
+                [{"doi": "10.1/seed1", "title": "Seed 1"}, {"doi": "10.1/seed2", "title": "Seed 2"}],
+                min_overlap=2,
+                http_get=_mock_oa_get,
+            )
+            assert len(milestones) == 1 and milestones[0]["doi"] == "10.1/w99"
+
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])
             assert lib.get_item(orphan["key"]) is None
 
             # Encourage Windows handle release before TemporaryDirectory cleanup.
-            del mirror, lib, router, llm_local, reloaded
+            del mirror, lib, router, rt_router, rt_router2, rt_router3, llm_local, reloaded, emb_client
             gc.collect()
     finally:
         if prev_db_env is None:

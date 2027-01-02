@@ -87,3 +87,13 @@ body.library-expanded-mode .compacttree{max-height:calc(100vh - 220px);min-heigh
 .rcSection .body sub,.rcSection .body sup,.rcMetaStrong sub,.rcMetaStrong sup,.rcText sub,.rcText sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}
 .rcSection .body sup,.rcMetaStrong sup,.rcText sup{top:-.4em}
 .rcSection .body sub,.rcMetaStrong sub,.rcText sub{bottom:-.25em}
+
+/* v2.3.3 Stage 4A citation snowballing modal */
+.citationRow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:9px 8px;border-top:1px solid #eceff2}
+.citationRow:first-child{border-top:0}
+.citationRow:hover{background:#f7f9fc}
+.citationMain{flex:1;min-width:0}
+.citationTitle{font-weight:600;font-size:13.5px;line-height:1.35;overflow-wrap:anywhere}
+.citationMeta{font-size:12px;color:#69727b;margin-top:3px;line-height:1.4}
+.citationActions{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.inLibBadge{display:inline-block;padding:2px 8px;border-radius:999px;background:#e6f4ea;color:#137333;font-size:11px;font-weight:700;cursor:pointer}

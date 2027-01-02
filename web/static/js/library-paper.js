@@ -125,7 +125,7 @@ function renderMissingPdfs(){
   for(const [loc,rows] of groups){
     let gid='pdfGroup'+(gi++), keys=rows.map(r=>r.key);
     html+=`<div style="margin:10px 0 4px;font-weight:700;display:flex;align-items:center;gap:8px"><input class="missingGroupCheck" id="${gid}" type="checkbox" onchange='selectMissingGroup(${JSON.stringify(keys)},this.checked)'>📁 ${esc(loc)}</div>`+
-      rows.map(r=>`<div class="paperline" style="margin-left:20px;align-items:flex-start"><input class="missingCheck" data-key="${r.key}" type="checkbox" ${missingPdfSelected.has(r.key)?'checked':''} onchange="toggleMissing('${r.key}',this.checked)" style="margin-top:7px"><div style="margin-left:7px;min-width:0"><div style="white-space:normal">📄 ${esc(r.title)}</div><div class="muted">${esc(r.year||'')} ${r.doi?'· DOI '+esc(r.doi):'· DOI unavailable'} ${r.has_card?'· Research Card preserved':''}</div></div></div>`).join('');
+      rows.map(r=>`<div class="paperline" style="margin-left:20px;align-items:flex-start"><input class="missingCheck" data-key="${r.key}" type="checkbox" ${missingPdfSelected.has(r.key)?'checked':''} onchange="toggleMissing('${r.key}',this.checked)" style="margin-top:7px"><div style="margin-left:7px;min-width:0"><div style="white-space:normal">📄 ${esc(r.title)}</div><div class="muted">${esc(r.year||'')} ${r.doi?'· DOI '+esc(r.doi):'· DOI unavailable'} ${r.has_card?'· Research Card preserved':''}${r.pmc_url?` · <a href="${esc(r.pmc_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Open on PMC</a>`:''}</div></div></div>`).join('');
   }
   missingPdfList.innerHTML=html||'<span class="ok">No missing PDFs.</span>';
   updateMissingCount(); updateMissingCheckboxStates();
@@ -140,7 +140,7 @@ function updateMissingCheckboxStates(){
 function toggleMissing(k,on){on?missingPdfSelected.add(k):missingPdfSelected.delete(k);updateMissingCount();updateMissingCheckboxStates()}
 function selectAllMissing(on){missingPdfSelected.clear();document.querySelectorAll('.missingCheck').forEach(c=>{c.checked=on;if(on)missingPdfSelected.add(c.dataset.key)});updateMissingCount();updateMissingCheckboxStates()}
 function updateMissingCount(){pdfSelectedCount.textContent=missingPdfSelected.size+' selected'}
-async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys=[...missingPdfSelected];pdfRecoveryMsg.textContent='Checking legal open-access sources for '+keys.length+' paper(s)…';try{let x=await api('/pdf-recovery/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_keys:keys})});let foundCount=(x.results||[]).filter(r=>r.ok).length;let resultHtml=x.results.map(r=>`${r.ok?'✓':'○'} ${esc(r.title||r.key)} — ${esc(r.message)}`).join('<br>');await refreshCounts();await refreshTrees();let y=await api('/pdf-recovery/missing');missingPdfRows=y.items||[];missingPdfSelected.clear();renderMissingPdfs();pdfRecoveryMsg.innerHTML=resultHtml;showToast(`PDF recovery finished: ${foundCount}/${keys.length} found`,foundCount?'ok':'info')}catch(e){pdfRecoveryMsg.textContent='Error: '+e.message;showToast('PDF recovery failed: '+e.message,'err')}}
+async function recoverSelectedPdfs(){if(!missingPdfSelected.size)return;let keys=[...missingPdfSelected];pdfRecoveryMsg.textContent='Checking legal open-access sources for '+keys.length+' paper(s)…';try{let x=await api('/pdf-recovery/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_keys:keys})});let foundCount=(x.results||[]).filter(r=>r.ok).length;let resultHtml=x.results.map(r=>`${r.ok?'✓':'○'} ${esc(r.title||r.key)} — ${esc(r.message)}${r.pmc_url?` · <a href="${esc(r.pmc_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Open on PMC</a>`:''}`).join('<br>');await refreshCounts();await refreshTrees();let y=await api('/pdf-recovery/missing');missingPdfRows=y.items||[];missingPdfSelected.clear();renderMissingPdfs();pdfRecoveryMsg.innerHTML=resultHtml;showToast(`PDF recovery finished: ${foundCount}/${keys.length} found`,foundCount?'ok':'info')}catch(e){pdfRecoveryMsg.textContent='Error: '+e.message;showToast('PDF recovery failed: '+e.message,'err')}}
 
 async function refreshCounts(){try{let l=await api('/cache');if(!l.ready){total.textContent=summarized.textContent=pending.textContent=nopdf.textContent='–';return}total.textContent=l.total;summarized.textContent=l.summarized;pending.textContent=l.pending;nopdf.textContent=l.no_pdf}catch(e){}}
 async function refreshTrees(){let x=await api('/cache');libraryItemsMap=x.items||{};treeData=x.tree||[];collectionRows=[];function rows(nodes,parts=[]){for(const n of nodes){let p=[...parts,n.name];collectionRows.push({key:n.key,name:n.name,path:p.join(' -> '),parts:p});rows(n.children||[],p)}}rows(treeData);treeData.forEach(n=>libOpen.add(n.key));_populateLibFilterTags();renderLibrary();let ks=document.getElementById('knowledgeScope');if(ks){let prev=ks.value;ks.innerHTML='<option value="">Entire Library</option>'+collectionRows.map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');if([...ks.options].some(o=>o.value===prev))ks.value=prev}}
@@ -160,14 +160,15 @@ function paperTagsHtml(tags){let a=(tags||[]).map(x=>typeof x==='string'?x:(x.ta
 async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});showToast('Added tag: '+t.trim(),'ok');await selectItem(selectedKey)}catch(e){showToast('Could not add tag: '+e.message,'err')}}
 async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});showToast('Removed tag: '+t,'ok');await selectItem(selectedKey)}catch(e){showToast('Could not remove tag: '+e.message,'err')}}
 
-function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._paperNextAction=na;
-let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':'Research Card'):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
+function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._currentPaperPmcUrl=r.pmc_url||'';window._paperNextAction=na;
+let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':(r.card_evidence==='full_text_xml'?'PMC XML Card':'Research Card')):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
 let cls=[cl.paper_type,cl.research_area].filter(Boolean).map(v=>`<span class="paperBadge subtle">${esc(v)}</span>`).join('');
-paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div class="paperFacts"><div><b>Authors</b> ${paperAuthorsHtml(r.authors||[])}</div><div><b>DOI</b> ${esc(r.doi||'Unavailable')}</div><div><b>Location</b> ${esc((r.locations||[]).join(' · ')||'Unfiled')}</div><div><b>Tags</b> ${paperTagsHtml(r.tags||[])}</div></div><details class="paperAbstract"><summary><b>Abstract</b></summary><div>${mathEsc(r.abstract||'No abstract available.')}</div></details>`;
+let pmcFact=r.pmcid?`<div><b>PMC</b> ${esc(r.pmcid)}${r.pmc_url?` · <a href="${esc(r.pmc_url)}" target="_blank" rel="noopener noreferrer">Open on PMC</a>`:''}</div>`:'';
+paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div class="paperFacts"><div><b>Authors</b> ${paperAuthorsHtml(r.authors||[])}</div><div><b>DOI</b> ${esc(r.doi||'Unavailable')}</div>${pmcFact}<div><b>Location</b> ${esc((r.locations||[]).join(' · ')||'Unfiled')}</div><div><b>Tags</b> ${paperTagsHtml(r.tags||[])}</div></div><details class="paperAbstract"><summary><b>Abstract</b></summary><div>${mathEsc(r.abstract||'No abstract available.')}</div></details>`;
 let nb=document.getElementById('paperNotesBox'),ni=document.getElementById('paperNotesInput'),nm=document.getElementById('paperNotesMsg');
 if(nb&&ni){nb.style.display='block';ni.value=r.user_notes||'';if(nm)nm.textContent=''}
 let acts=x.activity||[], comps=x.comparisons||[];paperActivity.style.display='block';paperActivity.innerHTML=`<div class="paperSectionTitle">Activity</div>${acts.length?acts.map(a=>`<div class="paperActivityRow">✓ ${esc(a.label)}</div>`).join(''):'<div class="muted">No saved analyses yet.</div>'}${comps.length?`<div class="paperComparisonLinks">${comps.map(q=>`<a onclick="openSavedComparison('${q.id}')">${esc(q.label)}</a>`).join('')}</div>`:''}<div class="paperNext"><b>Next</b> ${esc(na.reason||'')}</div>`;
-let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
+let b=document.getElementById('paperPrimaryBtn');if(na.kind==='ready'){b.textContent='Re-analyze';b.className='secondary smallbtn'}else{b.textContent=na.label||'Analyze';b.className='smallbtn'};let pb=document.getElementById('paperPdfBtn');if(pb)pb.style.display=(!r.has_pdf&&na.kind!=='find_pdf')?'inline-block':'none';let opb=document.getElementById('paperOpenPdfBtn');if(opb)opb.style.display=r.has_pdf?'inline-block':'none';let pmcb=document.getElementById('paperPmcBtn');if(pmcb)pmcb.style.display=window._currentPaperPmcUrl?'inline-block':'none';let upb=document.getElementById('paperUploadPdfBtn');if(upb)upb.textContent=r.has_pdf?'Replace PDF':'Upload PDF';
 if(c){renderResearchCard(c);showRecommendation(x.filing_recommendations||null,c.recommended_collection||'')}else{inlineCard.innerHTML='<div class="paperNoCard"><b>Research Card</b><br><span class="muted">No Research Card yet.</span></div>';recommend.classList.add('hidden')}
 }
 async function runPaperPrimaryAction(){if(!selectedKey)return;let a=(window._paperNextAction||{}).kind;if(a==='find_pdf'){await openPdfRecovery();missingPdfSelected.clear();missingPdfSelected.add(selectedKey);renderMissingPdfs();return}if(a==='file'){openLocation();return}let b=document.getElementById('paperPrimaryBtn'),old=b.textContent,keyAtStart=selectedKey;b.disabled=true;b.textContent='Working…';paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ Starting…</div>';try{let endpoint=a==='analyze_abstract'?'/process/abstract':'/process/manual';let force=(a==='ready'||a==='upgrade');let r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_key:keyAtStart,force})});paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="paperActivityRow">⏳ '+esc(r.message||'Analysis started')+'</div>';let finStatus=await waitForManualJob(r.item_key||keyAtStart);if(finStatus&&finStatus.finished_at)markJobToastHandled(finStatus.finished_at);await refreshCounts();await refreshTrees();await refreshNeedsAttention();if(selectedKey===keyAtStart)await selectItem(keyAtStart);showToast((finStatus&&finStatus.last_result)||'Paper analysis complete','ok')}catch(e){paperActivity.style.display='block';paperActivity.innerHTML='<div class="paperSectionTitle">Activity</div><div class="err">Analysis failed: '+esc(e.message)+'</div>';showToast('Analysis failed: '+e.message,'err')}finally{b.disabled=false;if(b.textContent==='Working…')b.textContent=old}}
@@ -693,4 +694,101 @@ async function savePaperNotes(){
     if(nm)nm.textContent='Saved ✓';
     showToast('Notes saved','ok');
   }catch(e){if(nm)nm.textContent='Save failed: '+e.message;showToast('Save notes failed: '+e.message,'err')}
+}
+
+/* Stage 4A: Open on PMC and OpenAlex Citation Snowballing modal. */
+function openCurrentPaperPmc(){
+  if(window._currentPaperPmcUrl){
+    window.open(window._currentPaperPmcUrl,'_blank','noopener,noreferrer');
+  }
+}
+let _citationsState={tab:'references',data:null,itemKey:null};
+async function openCitationsModal(){
+  if(!selectedKey)return;
+  _citationsState={tab:'references',data:null,itemKey:selectedKey};
+  let t=document.getElementById('citationsModalTitle');
+  if(t)t.textContent='Citations · '+(selectedTitleText||'Paper');
+  let rb=document.getElementById('citTabRefs'),cb=document.getElementById('citTabCited');
+  if(rb)rb.className='smallbtn';
+  if(cb)cb.className='secondary smallbtn';
+  openModal('citationsModal');
+  await loadCitations();
+}
+function setCitationsTab(tab){
+  _citationsState.tab=(tab==='cited_by')?'cited_by':'references';
+  let rb=document.getElementById('citTabRefs'),cb=document.getElementById('citTabCited');
+  if(rb)rb.className=(_citationsState.tab==='references'?'smallbtn':'secondary smallbtn');
+  if(cb)cb.className=(_citationsState.tab==='cited_by'?'smallbtn':'secondary smallbtn');
+  renderCitationsList();
+}
+async function loadCitations(){
+  if(!_citationsState.itemKey)return;
+  let sortEl=document.getElementById('citationsSort');
+  let sortVal=sortEl?sortEl.value:'citations';
+  let mEl=document.getElementById('citationsMsg'),lEl=document.getElementById('citationsList');
+  if(mEl)mEl.textContent='Fetching citations from OpenAlex (0 LLM calls)…';
+  if(lEl)lEl.innerHTML='';
+  try{
+    let x=await api('/item/'+encodeURIComponent(_citationsState.itemKey)+'/citations?sort='+encodeURIComponent(sortVal)+'&limit=30');
+    _citationsState.data=x;
+    if(!x.resolved){
+      if(mEl)mEl.textContent='Could not match this paper in OpenAlex.';
+      if(lEl)lEl.innerHTML='<div class="muted" style="padding:10px">Try enriching DOI / metadata first.</div>';
+      return;
+    }
+    let refs=(x.references||[]).length,cited=(x.cited_by||[]).length;
+    if(mEl)mEl.textContent=`${refs} reference(s) · ${cited} citing paper(s) · 0 LLM calls`;
+    renderCitationsList();
+  }catch(e){
+    if(mEl)mEl.textContent='Failed to load citations: '+e.message;
+    if(lEl)lEl.innerHTML='<div class="err" style="padding:10px">'+esc(e.message)+'</div>';
+    showToast('Citations lookup failed: '+e.message,'err');
+  }
+}
+function renderCitationsList(){
+  let lEl=document.getElementById('citationsList');if(!lEl)return;
+  let data=_citationsState.data;
+  if(!data||!data.resolved)return;
+  let rows=(_citationsState.tab==='cited_by'?data.cited_by:data.references)||[];
+  if(!rows.length){
+    lEl.innerHTML=`<div class="muted" style="padding:10px">No ${_citationsState.tab==='cited_by'?'citing papers':'references'} returned.</div>`;
+    return;
+  }
+  lEl.innerHTML=rows.map((r,idx)=>{
+    let auth=(r.authors||[]).slice(0,3).join(', ')+((r.authors||[]).length>3?' et al.':'');
+    let metaParts=[r.year||'',auth,r.journal||'',(Number(r.cited_by_count||0)>0?`${r.cited_by_count} citations`:'')].filter(Boolean);
+    let actHtml=r.in_library
+      ?`<span class="inLibBadge" title="Open in Paper View" onclick="closeModal('citationsModal');selectItem('${esc(r.library_key)}')">In Library</span>`
+      :`<button type="button" class="secondary smallbtn" onclick="addCitationToInbox(${idx})">+ Add to Inbox</button>`;
+    let linkHtml=r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open</a>`:'';
+    return `<div class="citationRow"><div class="citationMain"><div class="citationTitle">${esc(r.title||'Untitled')}</div><div class="citationMeta">${esc(metaParts.join(' · '))}${linkHtml?' · '+linkHtml:''}</div></div><div class="citationActions">${actHtml}</div></div>`;
+  }).join('');
+}
+async function addCitationToInbox(idx){
+  let data=_citationsState.data;if(!data)return;
+  let rows=(_citationsState.tab==='cited_by'?data.cited_by:data.references)||[];
+  let r=rows[idx];if(!r)return;
+  try{
+    let payload={
+      title:r.title||'Untitled',
+      authors:r.authors||[],
+      year:String(r.year||''),
+      journal:r.journal||'',
+      doi:r.doi||'',
+      pmid:r.pmid||'',
+      pmcid:r.pmcid||'',
+      url:r.url||'',
+      abstract:r.abstract||'',
+      fetch_metadata:!!(r.doi||r.pmid),
+      fetch_pdf:false,
+    };
+    let x=await api('/library/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    r.in_library=true;
+    r.library_key=x.item_key||'';
+    renderCitationsList();
+    await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    showToast(x.message||'Added to Inbox','ok');
+  }catch(e){
+    showToast('Could not add paper: '+e.message,'err');
+  }
 }

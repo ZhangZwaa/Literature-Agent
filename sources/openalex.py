@@ -91,35 +91,240 @@ def candidate_matches_identity(row, identity):
     year=str(row.get('year') or '')
     return bool(title and ('title-year',title,year) in keys)
 
-def search(query,max_results=25,policy=None,since=None,category='research'):
-    spec=split_structured_query(query); filters=[]; author=_resolve_author(spec)
-    if author and author.get('id'): filters.append('authorships.author.id:'+author['id'].rsplit('/',1)[-1])
+def _format_work(w):
+    doi = str(w.get('doi') or '').replace('https://doi.org/', '').strip()
+    ids = w.get('ids') or {}
+    pmid_raw = str(ids.get('pmid') or '')
+    pmid = pmid_raw.rstrip('/').rsplit('/', 1)[-1] if pmid_raw else ''
+    if pmid and not pmid.isdigit():
+        pmid = ''
+    pmcid_raw = str(ids.get('pmcid') or '')
+    pmcid = pmcid_raw.rstrip('/').rsplit('/', 1)[-1].upper() if pmcid_raw else ''
+    authors = []
+    aff = []
+    for au in w.get('authorships') or []:
+        nm = ((au.get('author') or {}).get('display_name') or '').strip()
+        if nm:
+            authors.append(nm)
+        for ins in au.get('institutions') or []:
+            nm2 = str(ins.get('display_name') or '').strip()
+            if nm2 and nm2 not in aff:
+                aff.append(nm2)
+    loc = w.get('primary_location') or {}
+    src = loc.get('source') or {}
+    wid = str(w.get('id') or '').rsplit('/', 1)[-1]
+    return {
+        'source': 'openalex',
+        'external_id': wid,
+        'title': w.get('display_name') or w.get('title') or '',
+        'abstract': _abstract(w.get('abstract_inverted_index')),
+        'year': str(w.get('publication_year') or ''),
+        'doi': doi,
+        'pmid': pmid,
+        'pmcid': pmcid,
+        'authors': authors[:20],
+        'affiliations': aff[:20],
+        'journal': src.get('display_name') or '',
+        'url': (f'https://doi.org/{doi}' if doi else str(w.get('id') or '')),
+        'openalex_id': str(w.get('id') or ''),
+        'cited_by_count': int(w.get('cited_by_count') or 0),
+        'referenced_works': [str(r) for r in (w.get('referenced_works') or []) if r],
+    }
+
+
+def search(query, max_results=25, policy=None, since=None, category='research', sort_mode='latest'):
+    spec = split_structured_query(query)
+    filters = []
+    author = _resolve_author(spec)
+    if author and author.get('id'):
+        filters.append('authorships.author.id:' + author['id'].rsplit('/', 1)[-1])
     if spec.get('year_from'):
-        filters.append('from_publication_date:'+spec['year_from']+'-01-01'); filters.append('to_publication_date:'+spec['year_to']+'-12-31')
-    params={'per-page':min(int(max_results),100),'sort':'publication_date:desc'}
-    if filters:params['filter']=','.join(filters)
-    search_bits=[]
+        filters.append('from_publication_date:' + spec['year_from'] + '-01-01')
+        filters.append('to_publication_date:' + spec['year_to'] + '-12-31')
+    sm = str(sort_mode or 'latest').strip().lower()
+    if sm == 'reviews' or str(category or '').lower() == 'review':
+        filters.append('type:review')
+    sort_expr = 'cited_by_count:desc' if sm == 'foundational' else 'publication_date:desc'
+    params = {'per-page': min(int(max_results), 100), 'sort': sort_expr}
+    if filters:
+        params['filter'] = ','.join(filters)
+    search_bits = []
     search_bits += spec.get('titles') or []
-    if spec.get('topic'):search_bits.append(spec['topic'])
+    if spec.get('topic'):
+        search_bits.append(spec['topic'])
     # If author could not be resolved, retain the name in broad search rather than returning nothing.
-    if not author: search_bits += spec.get('authors') or []
-    if spec.get('institutions') and not author: search_bits += spec.get('institutions') or []
-    if search_bits:params['search']=' '.join(search_bits)
-    if not params.get('filter') and not params.get('search'):return []
-    data=_get('/works',params); out=[]
+    if not author:
+        search_bits += spec.get('authors') or []
+    if spec.get('institutions') and not author:
+        search_bits += spec.get('institutions') or []
+    if search_bits:
+        params['search'] = ' '.join(search_bits)
+    if not params.get('filter') and not params.get('search'):
+        return []
+    data = _get('/works', params)
+    out = []
     for w in data.get('results') or []:
-        doi=str(w.get('doi') or '').replace('https://doi.org/','')
-        authors=[]; aff=[]
-        for au in w.get('authorships') or []:
-            nm=((au.get('author') or {}).get('display_name') or '').strip()
-            if nm:authors.append(nm)
-            for ins in au.get('institutions') or []:
-                nm2=str(ins.get('display_name') or '').strip()
-                if nm2 and nm2 not in aff:aff.append(nm2)
-        loc=w.get('primary_location') or {}; src=loc.get('source') or {}
-        row={'source':'openalex','external_id':str(w.get('id') or '').rsplit('/',1)[-1], 'title':w.get('display_name') or w.get('title') or '', 'abstract':_abstract(w.get('abstract_inverted_index')), 'year':str(w.get('publication_year') or ''), 'doi':doi, 'authors':authors[:20], 'affiliations':aff[:20], 'journal':src.get('display_name') or '', 'url':w.get('id') or '', 'openalex_id':w.get('id') or '', 'cited_by_count':w.get('cited_by_count',0)}
+        row = _format_work(w)
         if author and author.get('id'):
-            row['identity_confirmed_by']='openalex_author_id'
-            row['resolved_author_id']=str(author.get('id') or '').rsplit('/',1)[-1]
+            row['identity_confirmed_by'] = 'openalex_author_id'
+            row['resolved_author_id'] = str(author.get('id') or '').rsplit('/', 1)[-1]
         out.append(row)
     return out
+
+
+def fetch_work_by_identifiers(doi='', pmid='', arxiv_id='', title='', http_get=None):
+    """Resolve one OpenAlex work record by DOI, PMID, or title."""
+    getter = http_get if callable(http_get) else _get
+    doi_clean = str(doi or '').strip().lower().replace('https://doi.org/', '').replace('http://doi.org/', '')
+    if doi_clean:
+        try:
+            d = getter('/works/https://doi.org/' + urllib.parse.quote(doi_clean, safe=''), {})
+            if isinstance(d, dict) and d.get('id'):
+                return d
+        except Exception:
+            pass
+    pmid_clean = str(pmid or '').strip()
+    if pmid_clean.isdigit():
+        try:
+            d = getter('/works/pmid:' + pmid_clean, {})
+            if isinstance(d, dict) and d.get('id'):
+                return d
+        except Exception:
+            pass
+    arxiv_clean = str(arxiv_id or '').strip()
+    if arxiv_clean and not doi_clean:
+        try:
+            d = getter('/works/https://doi.org/' + urllib.parse.quote('10.48550/arXiv.' + arxiv_clean, safe=''), {})
+            if isinstance(d, dict) and d.get('id'):
+                return d
+        except Exception:
+            pass
+    title_clean = str(title or '').strip()
+    if title_clean:
+        try:
+            d = getter('/works', {'search': title_clean, 'per-page': 3})
+            want = ' '.join(title_clean.lower().split())
+            for w in (d.get('results') or []):
+                got = ' '.join(str(w.get('display_name') or '').lower().split())
+                if got == want or (len(want) >= 16 and (want in got or got in want)):
+                    return w
+        except Exception:
+            pass
+    return None
+
+
+def fetch_citations(meta, sort='citations', limit=30, http_get=None):
+    """Fetch OpenAlex References and Cited-by papers for one work. Zero LLM calls."""
+    getter = http_get if callable(http_get) else _get
+    lim = max(1, min(50, int(limit or 30)))
+    sort_key = 'cited_by_count:desc' if str(sort or 'citations').lower() != 'year' else 'publication_date:desc'
+    work = fetch_work_by_identifiers(
+        doi=meta.get('doi', ''),
+        pmid=meta.get('pmid', ''),
+        arxiv_id=meta.get('arxiv_id', ''),
+        title=meta.get('title', ''),
+        http_get=getter,
+    )
+    if not work:
+        return {'resolved': False, 'work': None, 'references': [], 'cited_by': []}
+
+    wid = str(work.get('id') or '').rstrip('/').rsplit('/', 1)[-1]
+    ref_ids = []
+    for ref_url in work.get('referenced_works') or []:
+        rid = str(ref_url or '').rstrip('/').rsplit('/', 1)[-1]
+        if rid.startswith('W'):
+            ref_ids.append(rid)
+
+    references = []
+    if ref_ids:
+        try:
+            batch = ref_ids[: min(50, max(lim, 25))]
+            d = getter('/works', {'filter': 'openalex:' + '|'.join(batch), 'per-page': len(batch)})
+            references = [_format_work(w) for w in (d.get('results') or [])]
+            if str(sort or 'citations').lower() == 'year':
+                references.sort(key=lambda r: (int(r.get('year') or 0) if str(r.get('year') or '').isdigit() else 0, int(r.get('cited_by_count') or 0)), reverse=True)
+            else:
+                references.sort(key=lambda r: (int(r.get('cited_by_count') or 0), int(r.get('year') or 0) if str(r.get('year') or '').isdigit() else 0), reverse=True)
+            references = references[:lim]
+        except Exception:
+            references = []
+
+    cited_by = []
+    if wid:
+        try:
+            d = getter('/works', {'filter': f'cites:{wid}', 'sort': sort_key, 'per-page': lim})
+            cited_by = [_format_work(w) for w in (d.get('results') or [])]
+        except Exception:
+            cited_by = []
+
+    return {
+        'resolved': True,
+        'work': {
+            'openalex_id': str(work.get('id') or ''),
+            'title': work.get('display_name') or meta.get('title') or '',
+            'year': str(work.get('publication_year') or ''),
+            'cited_by_count': int(work.get('cited_by_count') or 0),
+        },
+        'references': references,
+        'cited_by': cited_by,
+    }
+
+
+def find_missing_milestones(items_meta, library_dois=None, library_titles=None, min_overlap=2, limit=12, http_get=None):
+    """Deterministic 0-LLM co-citation scan returning foundational papers missing from the library."""
+    from collections import Counter
+    import re
+
+    def _nt(t):
+        return re.sub(r'[^a-z0-9]+', ' ', str(t or '').lower()).strip()
+
+    getter = http_get if callable(http_get) else _get
+    known_dois = {str(d).lower().replace('https://doi.org/', '').strip() for d in (library_dois or set()) if d}
+    known_titles = {_nt(t) for t in (library_titles or set()) if t}
+    for m in items_meta or []:
+        if m.get('doi'):
+            known_dois.add(str(m['doi']).lower().replace('https://doi.org/', '').strip())
+        if m.get('title'):
+            known_titles.add(_nt(m['title']))
+
+    counts = Counter()
+    for m in items_meta or []:
+        w = fetch_work_by_identifiers(
+            doi=m.get('doi', ''),
+            pmid=m.get('pmid', ''),
+            arxiv_id=m.get('arxiv_id', ''),
+            title=m.get('title', ''),
+            http_get=getter,
+        )
+        if not w:
+            continue
+        seen_in_work = set()
+        for ref_url in w.get('referenced_works') or []:
+            rid = str(ref_url or '').rstrip('/').rsplit('/', 1)[-1]
+            if rid.startswith('W') and rid not in seen_in_work:
+                seen_in_work.add(rid)
+                counts[rid] += 1
+
+    min_ov = max(1, int(min_overlap or 2))
+    top_ids = [wid for wid, cnt in counts.most_common(60) if cnt >= min_ov]
+    if not top_ids:
+        return []
+
+    try:
+        d = getter('/works', {'filter': 'openalex:' + '|'.join(top_ids[:45]), 'per-page': min(50, len(top_ids))})
+        works = d.get('results') or []
+    except Exception:
+        return []
+
+    out = []
+    for w in works:
+        row = _format_work(w)
+        wid = row['external_id']
+        doi = str(row.get('doi') or '').lower().strip()
+        nt = _nt(row.get('title'))
+        if (doi and doi in known_dois) or (nt and nt in known_titles):
+            continue
+        row['overlap_count'] = int(counts.get(wid, 0))
+        out.append(row)
+    out.sort(key=lambda r: (r['overlap_count'], r['cited_by_count']), reverse=True)
+    return out[: max(1, int(limit or 12))]

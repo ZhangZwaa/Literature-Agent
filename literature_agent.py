@@ -62,6 +62,10 @@ MODEL = llm_router.active_heavy_info()["model"] or primary_llm.model
 gemini = llm_router
 
 
+def _fresh_router():
+    return LLMRouter(BASE_DIR / "user" / "llm.json", BASE_DIR / "user" / "local_llm.json", BASE_DIR)
+
+
 # ============================================================
 # COLLECTION FUNCTIONS
 # ============================================================
@@ -91,6 +95,8 @@ def _item_to_legacy_dict(item):
             "key": item["key"],
             "title": item.get("title", "Untitled"),
             "DOI": item.get("doi", ""),
+            "pmid": item.get("pmid", ""),
+            "pmcid": item.get("pmcid", ""),
             "date": item.get("published") or item.get("year") or "",
             "dateAdded": item.get("date_added", ""),
             "url": item.get("url", ""),
@@ -490,17 +496,23 @@ Why useful to me:
 """
 
 
-def summarize_abstract(title, doi, abstract, progress=None):
+def _summarize_abstract_with_model(title, doi, abstract, progress=None):
     abstract = str(abstract or "").strip()
     if len(abstract) < 80:
         raise RuntimeError("The paper does not have enough abstract text for an Abstract Card.")
     if progress:
         progress("abstract", "Analyzing title + abstract...")
     prompt = build_abstract_prompt(title, doi, abstract)
-    interaction = gemini.interactions.create(model=MODEL, input=prompt)
-    text = (interaction.output_text or "").strip()
+    router = _fresh_router()
+    raw_text, _side, model_used = router.generate_for_task("research_card", prompt)
+    text = (raw_text or "").strip()
     if not text:
         raise RuntimeError("LLM returned an empty Abstract Card.")
+    return text, (model_used or MODEL)
+
+
+def summarize_abstract(title, doi, abstract, progress=None):
+    text, _ = _summarize_abstract_with_model(title, doi, abstract, progress=progress)
     return text
 
 
@@ -508,10 +520,11 @@ def summarize_abstract(title, doi, abstract, progress=None):
 # PRIMARY LLM
 # ============================================================
 
-def summarize_paper(title, doi, paper_text, progress=None):
-    """Run full-paper LLM analysis with a bounded wait and one retry."""
+def _summarize_paper_with_model(title, doi, paper_text, progress=None):
+    """Run full-paper LLM analysis via Task Routing with a bounded wait and one retry."""
     prompt = build_prompt(title, doi, paper_text)
     timeout = max(15, FULL_ANALYSIS_TIMEOUT_SECONDS)
+    router = _fresh_router()
     last_error = None
     for attempt in range(FULL_ANALYSIS_RETRIES + 1):
         if progress:
@@ -519,8 +532,9 @@ def summarize_paper(title, doi, paper_text, progress=None):
         box = {}
         def worker():
             try:
-                interaction = gemini.interactions.create(model=MODEL, input=prompt)
-                box["text"] = (interaction.output_text or "").strip()
+                raw_text, _side, model_used = router.generate_for_task("research_card", prompt, timeout=timeout)
+                box["text"] = (raw_text or "").strip()
+                box["model"] = model_used or MODEL
             except Exception as exc:
                 box["error"] = exc
         th = threading.Thread(target=worker, daemon=True)
@@ -537,9 +551,15 @@ def summarize_paper(title, doi, paper_text, progress=None):
                 progress("gemini_retry", f"LLM request failed · retrying once: {type(last_error).__name__}")
             continue
         if box.get("text"):
-            return box["text"]
+            return box["text"], (box.get("model") or MODEL)
         last_error = RuntimeError("LLM returned an empty response.")
     raise RuntimeError(f"LLM analysis failed after {FULL_ANALYSIS_RETRIES + 1} attempt(s): {last_error}")
+
+
+def summarize_paper(title, doi, paper_text, progress=None):
+    """Run full-paper LLM analysis with a bounded wait and one retry."""
+    text, _ = _summarize_paper_with_model(title, doi, paper_text, progress=progress)
+    return text
 
 
 # ============================================================
@@ -643,32 +663,57 @@ def process_paper(item, progress=None):
         return "already_done"
 
     attachment = find_pdf_attachment(item_key)
-    if attachment is None:
-        print("SKIPPED: No local PDF attachment.")
-        return "no_pdf"
+    pdf_path = attachment["data"].get("path", "") if attachment else ""
+    paper_text = ""
+    evidence_level = "full_text"
 
-    pdf_path = attachment["data"].get("path", "")
-    if not pdf_path or not Path(pdf_path).is_file():
-        print("SKIPPED: Local PDF file is missing on disk.")
-        return "no_pdf"
+    if pdf_path and Path(pdf_path).is_file():
+        print("PDF found:", pdf_path)
+        if progress:
+            progress("reading_pdf", "Reading local PDF...")
+        print("Extracting text with PyMuPDF...")
+        paper_text = extract_pdf_text(pdf_path)
+        char_count = len(paper_text)
+        if progress:
+            progress("pdf_extracted", f"PDF text extracted · {char_count:,} characters")
+        print(f"Extracted approximately {char_count:,} characters.")
+    else:
+        # Fallback: try open-access PMC JATS full-text XML when PDF redistribution is restricted.
+        from core.pdf_resolver import resolve_pmcid, fetch_pmc_fulltext_xml
 
-    print("PDF found:", pdf_path)
-    if progress:
-        progress("reading_pdf", "Reading local PDF...")
+        pmcid = str(data.get("pmcid") or "").strip()
+        if not pmcid:
+            pmcid = resolve_pmcid({
+                "title": title,
+                "doi": doi,
+                "pmid": data.get("pmid", ""),
+                "url": data.get("url", ""),
+            })
+            if pmcid:
+                try:
+                    library.update_item(item_key, {"pmcid": pmcid})
+                except Exception:
+                    pass
+        if pmcid:
+            if progress:
+                progress("reading_xml", f"Fetching PMC full-text XML ({pmcid})...")
+            xml_text, xml_source = fetch_pmc_fulltext_xml(pmcid)
+            if len(xml_text) >= 1000:
+                paper_text = xml_text
+                evidence_level = "full_text_xml"
+                if progress:
+                    progress("xml_extracted", f"PMC XML extracted ({xml_source}) · {len(paper_text):,} characters")
+                print(f"Extracted {len(paper_text):,} characters from {xml_source} ({pmcid}).")
+        if not paper_text:
+            print("SKIPPED: No local PDF attachment or PMC full-text XML available.")
+            return "no_pdf"
 
-    print("Extracting text with PyMuPDF...")
-    paper_text = extract_pdf_text(pdf_path)
-    char_count = len(paper_text)
-    if progress:
-        progress("pdf_extracted", f"PDF text extracted · {char_count:,} characters")
-    print(f"Extracted approximately {char_count:,} characters.")
-
-    if char_count < 1000:
+    if len(paper_text) < 1000:
         print("FAILED: Too little extractable text.")
         return "failed"
 
-    print(f"Analyzing with {MODEL}...")
-    summary = summarize_paper(title, doi, paper_text, progress=progress)
+    summary, model_used = _summarize_paper_with_model(title, doi, paper_text, progress=progress)
+    print(f"Analyzed with {model_used}.")
     if progress:
         progress("gemini_done", "LLM response received")
 
@@ -676,7 +721,7 @@ def process_paper(item, progress=None):
         print("Saving Research Card to local SQLite library...")
         if progress:
             progress("writing_card", "Saving Research Card locally...")
-        write_summary(item_key, summary, model=MODEL, evidence_level="full_text")
+        write_summary(item_key, summary, model=model_used, evidence_level=evidence_level)
         print(f"Adding tag: {AI_TAG}")
         try:
             add_ai_tag(item_key)

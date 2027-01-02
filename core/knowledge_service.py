@@ -108,18 +108,55 @@ def _author_match(row, requested):
             if len(rp[1])==1 and rp[0]==np[-1] and np[0].startswith(rp[1]): return True
     return False
 
+def _card_text_parts(row):
+    card = row.get('card') if isinstance(row.get('card'), dict) else {}
+    bits = []
+    for field in ('keywords', 'problem', 'approach', 'results', 'limitations', 'quick_meta'):
+        val = str(card.get(field) or '').strip()
+        if val:
+            bits.append(val)
+    return ' '.join(bits)
+
+
+def _card_excerpt(row):
+    card = row.get('card') if isinstance(row.get('card'), dict) else {}
+    lines = []
+    for field, label in (
+        ('keywords', 'Keywords'),
+        ('problem', 'Problem'),
+        ('approach', 'Approach'),
+        ('results', 'Results'),
+        ('limitations', 'Limitations'),
+    ):
+        val = str(card.get(field) or '').strip()
+        if val:
+            lines.append(f'{label}: {val[:900]}')
+    return '\n'.join(lines)
+
+
+def _evidence_level(row):
+    card_txt = _card_excerpt(row)
+    if card_txt:
+        return 'research_card'
+    if str(row.get('abstract') or '').strip():
+        return 'abstract'
+    return 'metadata-only'
+
+
 def _keywords(row):
-    # Knowledge retrieval never consumes Research Cards or PDF text. Tags/extra are cheap metadata only.
-    tags=row.get('tags') or []
-    if isinstance(tags,list):
-        tags=' '.join((x.get('tag','') if isinstance(x,dict) else str(x)) for x in tags)
-    return (str(tags or '')+' '+str(row.get('extra') or ''))[:2500]
+    tags = row.get('tags') or []
+    if isinstance(tags, list):
+        tags = ' '.join((x.get('tag', '') if isinstance(x, dict) else str(x)) for x in tags)
+    card = row.get('card') if isinstance(row.get('card'), dict) else {}
+    card_kw = str(card.get('keywords') or '')
+    return (str(tags or '') + ' ' + card_kw + ' ' + str(row.get('extra') or ''))[:2500]
+
 
 def _dedupe(items):
-    out=[]; seen_keys=set(); seen_doi=set(); seen_titles=set()
+    out = []; seen_keys = set(); seen_doi = set(); seen_titles = set()
     for row in items:
-        key=str(row.get('key') or '')
-        doi=_doi(row); nt=_norm_title(row.get('title'))
+        key = str(row.get('key') or '')
+        doi = _doi(row); nt = _norm_title(row.get('title'))
         if key and key in seen_keys: continue
         if doi and doi in seen_doi: continue
         if nt and nt in seen_titles: continue
@@ -129,151 +166,253 @@ def _dedupe(items):
         out.append(row)
     return out
 
+
 def _descendant_keys(tree, root_key):
-    found=set()
+    found = set()
     def walk(nodes, active=False):
         for n in nodes or []:
-            here=active or n.get('key')==root_key
+            here = active or n.get('key') == root_key
             if here: found.add(n.get('key'))
             walk(n.get('children') or [], here)
     walk(tree or [])
     return found
 
+
 def _scope_items(cache, collection_key=None, include_subcollections=True):
-    items=list((cache.get('items') or {}).values())
+    items = list((cache.get('items') or {}).values())
     if not collection_key: return items
-    keys=_descendant_keys(cache.get('tree') or [], collection_key) if include_subcollections else {collection_key}
+    keys = _descendant_keys(cache.get('tree') or [], collection_key) if include_subcollections else {collection_key}
     return [r for r in items if keys.intersection(set(r.get('collection_keys') or []))]
 
-def retrieve(cache, question, limit=8, collection_key=None, include_subcollections=True, prefilter_limit=40, threshold=28):
-    """Two-stage local retrieval, zero LLM/network calls.
 
-    Stage 1: title + keyword/tag/metadata prefilter.
-    Stage 2: abstract rerank only for the prefiltered papers.
-    Research Cards and PDF text are deliberately excluded.
+def retrieve(cache, question, limit=8, collection_key=None, include_subcollections=True, prefilter_limit=40, threshold=28, vector_scores=None):
+    """Hybrid local retrieval (0 generative LLM calls): BM25 + optional local-vector RRF.
+
+    Covers title, authors, tags, abstract, Research Card sections, and My Notes.
+    When vector_scores is supplied, strong semantic hits bypass lexical prefiltering so
+    cross-lingual (e.g. Chinese -> English) and conceptual queries are recalled.
     """
-    items=_dedupe(_scope_items(cache, collection_key, include_subcollections))
-    screened_total=len(items)
-    author_constraint=_extract_author_constraint(question)
-    structured=_extract_structured_constraints(question)
+    items = _dedupe(_scope_items(cache, collection_key, include_subcollections))
+    screened_total = len(items)
+    author_constraint = _extract_author_constraint(question)
+    structured = _extract_structured_constraints(question)
     if structured['doi']:
-        items=[r for r in items if _doi(r)==structured['doi']]
+        items = [r for r in items if _doi(r) == structured['doi']]
     if structured['tag']:
-        wanted=structured['tag'].lower(); items=[r for r in items if wanted in _tag_values(r)]
+        wanted = structured['tag'].lower(); items = [r for r in items if wanted in _tag_values(r)]
     if structured['year_from']:
-        a=int(structured['year_from']); b=int(structured['year_to']); items=[r for r in items if str(r.get('year') or '')[:4].isdigit() and a<=int(str(r.get('year'))[:4])<=b]
+        a = int(structured['year_from']); b = int(structured['year_to'])
+        items = [r for r in items if str(r.get('year') or '')[:4].isdigit() and a <= int(str(r.get('year'))[:4]) <= b]
     if author_constraint:
-        items=[r for r in items if _author_match(r,author_constraint)]
-        # For an author-only request, matching Zotero creators are already the answer set.
-        stripped=re.sub(re.escape(author_constraint),' ',str(question or ''),flags=re.I)
-        stripped=re.sub(r'author\s*:\s*[\"“”]?',' ',stripped,flags=re.I)
-        residual=[t for t in _tokens(stripped) if t not in {'written','author','authors','article','articles','write','wrote'}]
+        items = [r for r in items if _author_match(r, author_constraint)]
+        stripped = re.sub(re.escape(author_constraint), ' ', str(question or ''), flags=re.I)
+        stripped = re.sub(r'author\s*:\s*[\"“”]?',' ',stripped,flags=re.I)
+        residual = [t for t in _tokens(stripped) if t not in {'written','author','authors','article','articles','write','wrote'}]
         if not residual:
-            out=[]
-            for row in items[:max(1,int(limit))]:
-                out.append({'key':row.get('key',''),'title':row.get('title') or 'Untitled','year':row.get('year',''),
-                    'doi':row.get('doi',''),'relevance':100.0,'abstract':str(row.get('abstract') or '')[:3200],
-                    'evidence':'metadata-only','has_pdf':bool(row.get('has_pdf')),'authors':row.get('authors') or [],'tags':row.get('tags') or []})
-            return out, {'screened':screened_total,'prefiltered':len(items),'eligible':len(out),'author_filter':author_constraint,'author_matches':len(items),'structured_only':True}
-    stripped_q=str(question or '')
-    stripped_q=re.sub(r'tag\s*:\s*(?:"[^"]+"|[^\s]+)',' ',stripped_q,flags=re.I)
-    stripped_q=re.sub(r'year\s*:\s*\d{4}(?:\s*-\s*\d{4})?',' ',stripped_q,flags=re.I)
-    stripped_q=re.sub(r'(?:doi\s*:\s*)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+',' ',stripped_q,flags=re.I)
-    q=_tokens(stripped_q)
+            out = []
+            for row in items[:max(1, int(limit))]:
+                out.append({
+                    'key': row.get('key', ''), 'title': row.get('title') or 'Untitled', 'year': row.get('year', ''),
+                    'doi': row.get('doi', ''), 'relevance': 100.0, 'abstract': str(row.get('abstract') or '')[:3200],
+                    'card_excerpt': _card_excerpt(row), 'user_notes': str(row.get('user_notes') or '')[:1200],
+                    'evidence': 'metadata-only', 'has_pdf': bool(row.get('has_pdf')),
+                    'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
+                })
+            return out, {'screened': screened_total, 'prefiltered': len(items), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items), 'structured_only': True, 'retrieval_mode': 'structured'}
+
+    stripped_q = str(question or '')
+    stripped_q = re.sub(r'tag\s*:\s*(?:"[^"]+"|[^\s]+)', ' ', stripped_q, flags=re.I)
+    stripped_q = re.sub(r'year\s*:\s*\d{4}(?:\s*-\s*\d{4})?', ' ', stripped_q, flags=re.I)
+    stripped_q = re.sub(r'(?:doi\s*:\s*)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+', ' ', stripped_q, flags=re.I)
+    q = _tokens(stripped_q)
     if not q and items and any(structured.values()):
-        out=[]
-        for row in items[:max(1,int(limit))]:
-            out.append({'key':row.get('key',''),'title':row.get('title') or 'Untitled','year':row.get('year',''),'doi':row.get('doi',''),'relevance':100.0,'abstract':str(row.get('abstract') or '')[:3200],'evidence':'metadata-only','has_pdf':bool(row.get('has_pdf')),'authors':row.get('authors') or [],'tags':row.get('tags') or []})
-        return out, {'screened':screened_total,'prefiltered':len(items),'eligible':len(out),'author_filter':author_constraint,'author_matches':len(items) if author_constraint else None,'structured_only':True,'filters':structured}
-    if not q or not items:
-        return [], {'screened':screened_total,'prefiltered':0,'eligible':0,'author_filter':author_constraint,'author_matches':len(items) if author_constraint else None,'filters':structured}
+        out = []
+        for row in items[:max(1, int(limit))]:
+            out.append({
+                'key': row.get('key', ''), 'title': row.get('title') or 'Untitled', 'year': row.get('year', ''),
+                'doi': row.get('doi', ''), 'relevance': 100.0, 'abstract': str(row.get('abstract') or '')[:3200],
+                'card_excerpt': _card_excerpt(row), 'user_notes': str(row.get('user_notes') or '')[:1200],
+                'evidence': 'metadata-only', 'has_pdf': bool(row.get('has_pdf')),
+                'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
+            })
+        return out, {'screened': screened_total, 'prefiltered': len(items), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'structured_only': True, 'filters': structured, 'retrieval_mode': 'structured'}
 
-    # Stage 1: cheap title/keyword coverage. Do not touch abstracts for the full library.
-    stage1=[]
-    qset=set(q)
+    vec_map = {str(k): float(v) for k, v in (vector_scores or {}).items()} if isinstance(vector_scores, dict) else {}
+    has_vectors = bool(vec_map)
+    if (not q and not has_vectors) or not items:
+        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'filters': structured, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25'}
+
+    # Stage 1: lexical prefilter across metadata, tags, Research Card keywords/sections, and My Notes.
+    qset = set(q)
+    stage1_by_key = {}
+    stage1_list = []
     for row in items:
-        title=str(row.get('title') or '')
-        kw=_keywords(row); author=_author_text(row)
-        tt=_tokens(title); kt=_tokens(kw); au=_tokens(author)
-        tset=set(tt); kset=set(kt); aset=set(au)
-        title_hits=len(qset & tset); kw_hits=len(qset & kset); author_hits=len(qset & aset)
-        phrase_bonus=1.5 if any(' ' in x and x in title.lower() for x in [question.lower().strip()]) else 0
-        # Exact query-term coverage dominates; title is much stronger than metadata keywords.
-        score=(title_hits*4.0)+(author_hits*3.2)+(kw_hits*1.25)+phrase_bonus
-        # Keep a small lexical fallback for longer scientific terms.
-        if score<=0:
-            score=sum(0.35 for t in qset if any(t in x or x in t for x in tset if len(x)>4))
-        if score>0: stage1.append((score,row))
-    stage1.sort(key=lambda x:x[0],reverse=True)
-    stage1=stage1[:max(int(prefilter_limit),int(limit)*3)]
-    if not stage1:
-        return [], {'screened':screened_total,'prefiltered':0,'eligible':0,'author_filter':author_constraint,'author_matches':len(items) if author_constraint else None}
+        ik = str(row.get('key') or '')
+        title = str(row.get('title') or '')
+        kw = _keywords(row); author = _author_text(row)
+        card_body = _card_text_parts(row)
+        notes_body = str(row.get('user_notes') or '')
+        tt = _tokens(title); kt = _tokens(kw); au = _tokens(author)
+        ct = _tokens(card_body); nt = _tokens(notes_body)
+        tset = set(tt); kset = set(kt); aset = set(au); cset = set(ct); nset = set(nt)
+        title_hits = len(qset & tset); kw_hits = len(qset & kset); author_hits = len(qset & aset)
+        card_hits = len(qset & cset); note_hits = len(qset & nset)
+        phrase_bonus = 1.5 if any(' ' in x and x in title.lower() for x in [question.lower().strip()]) else 0
+        score = (title_hits * 4.0) + (author_hits * 3.2) + (kw_hits * 1.6) + (card_hits * 1.25) + (note_hits * 1.1) + phrase_bonus
+        if score <= 0 and qset:
+            score = sum(0.35 for t in qset if any(t in x or x in t for x in (tset | cset) if len(x) > 4))
+        if score > 0:
+            stage1_list.append((score, row))
+            stage1_by_key[ik] = score
 
-    # Stage 2: BM25-style abstract rerank on only the small stage-1 pool.
-    docs=[]; df=Counter()
-    for s1,row in stage1:
-        abstract=str(row.get('abstract') or '')
-        at=_tokens(abstract); tf=Counter(at)
-        docs.append((s1,row,abstract,tf,len(at)))
-        for t in set(at): df[t]+=1
-    n=len(docs); avgdl=sum(x[4] for x in docs)/max(1,n)
-    raw=[]
-    for s1,row,abstract,tf,dl in docs:
-        bm=0.0
+    stage1_list.sort(key=lambda x: x[0], reverse=True)
+    pool_limit = max(int(prefilter_limit), int(limit) * 3)
+    stage1 = stage1_list[:pool_limit]
+    pool_by_key = {str(row.get('key') or ''): (s1, row) for s1, row in stage1}
+
+    # Include strong semantic hits even when lexical overlap is zero (e.g. cross-lingual queries).
+    vec_ranked = []
+    if has_vectors:
+        item_lookup = {str(r.get('key') or ''): r for r in items}
+        for ik, vs in sorted(vec_map.items(), key=lambda x: x[1], reverse=True):
+            if ik not in item_lookup or vs < 0.25:
+                continue
+            vec_ranked.append((ik, vs))
+            if ik not in pool_by_key and len(vec_ranked) <= pool_limit:
+                pool_by_key[ik] = (0.0, item_lookup[ik])
+
+    if not pool_by_key:
+        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25'}
+
+    # Stage 2: BM25 across abstract + Research Card + My Notes.
+    docs = []; df = Counter()
+    for ik, (s1, row) in pool_by_key.items():
+        abstract = str(row.get('abstract') or '')
+        rich_body = ' '.join(x for x in (abstract, _card_text_parts(row), str(row.get('user_notes') or '')) if x)
+        at = _tokens(rich_body); tf = Counter(at)
+        docs.append((ik, s1, row, abstract, rich_body, tf, len(at)))
+        for t in set(at): df[t] += 1
+    n = len(docs); avgdl = sum(x[6] for x in docs) / max(1, n)
+
+    lex_scored = []
+    for ik, s1, row, abstract, rich_body, tf, dl in docs:
+        bm = 0.0
         for term in q:
-            f=tf.get(term,0)
+            f = tf.get(term, 0)
             if not f: continue
-            idf=math.log(1+(n-df.get(term,0)+0.5)/(df.get(term,0)+0.5))
-            bm += idf*(f*2.2/(f+1.2*(1-0.72+0.72*dl/max(1,avgdl))))
-        coverage=len(set(q)&set(_tokens((row.get('title') or '')+' '+abstract)))/max(1,len(set(q)))
-        raw_score=s1*1.8+bm*2.0+coverage*8.0
-        raw.append((raw_score,coverage,row,abstract))
-    raw.sort(key=lambda x:x[0],reverse=True)
-    top=raw[0][0] if raw else 1.0
-    out=[]
-    for raw_score,coverage,row,abstract in raw:
-        relative=100.0*raw_score/max(top,1e-9)
-        # Require either meaningful query coverage or strong relative retrieval score.
-        relevance=min(100, round(relative*0.72 + coverage*28,1))
-        if relevance < float(threshold): continue
-        evidence='abstract' if abstract.strip() else 'metadata-only'
+            idf = math.log(1 + (n - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5))
+            bm += idf * (f * 2.2 / (f + 1.2 * (1 - 0.72 + 0.72 * dl / max(1, avgdl))))
+        coverage = len(qset & set(_tokens((row.get('title') or '') + ' ' + rich_body))) / max(1, len(qset)) if qset else 0.0
+        raw_score = s1 * 1.8 + bm * 2.0 + coverage * 8.0
+        lex_scored.append((raw_score, coverage, ik, row, abstract))
+
+    lex_scored.sort(key=lambda x: x[0], reverse=True)
+    lex_rank = {ik: idx for idx, (rs, _, ik, _, _) in enumerate(lex_scored, 1) if rs > 0}
+    vec_rank = {ik: idx for idx, (ik, _) in enumerate(vec_ranked, 1)}
+
+    combined = []
+    if has_vectors and vec_rank:
+        rrf_k = 60.0
+        max_possible_rrf = (1.0 / (rrf_k + 1.0)) * (2.0 if lex_rank else 1.0)
+        for raw_score, coverage, ik, row, abstract in lex_scored:
+            lr = lex_rank.get(ik)
+            vr = vec_rank.get(ik)
+            if lr is None and vr is None:
+                continue
+            rrf = (1.0 / (rrf_k + lr) if lr is not None else 0.0) + (1.0 / (rrf_k + vr) if vr is not None else 0.0)
+            vsim = max(0.0, float(vec_map.get(ik, 0.0)))
+            combined.append((rrf, coverage, vsim, raw_score, row, abstract, max_possible_rrf))
+        combined.sort(key=lambda x: (x[0], x[2], x[3]), reverse=True)
+        out = []
+        top_rrf = combined[0][0] if combined else 1.0
+        for rrf, coverage, vsim, raw_score, row, abstract, max_rrf in combined:
+            rel_rrf = 100.0 * rrf / max(top_rrf, max_rrf * 0.5, 1e-9)
+            relevance = min(100, round(rel_rrf * 0.65 + coverage * 15.0 + vsim * 25.0, 1))
+            if relevance < float(threshold):
+                continue
+            ev = _evidence_level(row)
+            out.append({
+                'key': row.get('key', ''), 'title': row.get('title') or 'Untitled', 'year': row.get('year', ''),
+                'doi': row.get('doi', ''), 'relevance': relevance, 'abstract': abstract[:3200],
+                'card_excerpt': _card_excerpt(row), 'user_notes': str(row.get('user_notes') or '')[:1200],
+                'evidence': ev, 'has_pdf': bool(row.get('has_pdf')),
+                'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
+                'vector_similarity': round(vsim, 4),
+            })
+            if len(out) >= max(1, int(limit)):
+                break
+        return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf'}
+
+    # Pure BM25 fallback (no local embedding backend configured or available).
+    top = lex_scored[0][0] if lex_scored else 1.0
+    out = []
+    for raw_score, coverage, ik, row, abstract in lex_scored:
+        if raw_score <= 0:
+            continue
+        relative = 100.0 * raw_score / max(top, 1e-9)
+        relevance = min(100, round(relative * 0.72 + coverage * 28, 1))
+        if relevance < float(threshold):
+            continue
+        ev = _evidence_level(row)
         out.append({
-            'key':row.get('key',''),'title':row.get('title') or 'Untitled','year':row.get('year',''),
-            'doi':row.get('doi',''),'relevance':relevance,'abstract':abstract[:3200],
-            'evidence':evidence,'has_pdf':bool(row.get('has_pdf')),'authors':row.get('authors') or [],'tags':row.get('tags') or [],
+            'key': row.get('key', ''), 'title': row.get('title') or 'Untitled', 'year': row.get('year', ''),
+            'doi': row.get('doi', ''), 'relevance': relevance, 'abstract': abstract[:3200],
+            'card_excerpt': _card_excerpt(row), 'user_notes': str(row.get('user_notes') or '')[:1200],
+            'evidence': ev, 'has_pdf': bool(row.get('has_pdf')),
+            'authors': row.get('authors') or [], 'tags': row.get('tags') or [],
         })
-        if len(out)>=max(1,int(limit)): break
-    return out, {'screened':screened_total,'prefiltered':len(stage1),'eligible':len(out),'author_filter':author_constraint,'author_matches':len(items) if author_constraint else None}
+        if len(out) >= max(1, int(limit)):
+            break
+    return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'bm25'}
+
 
 def build_prompt(question, rows, language='english', history=None):
-    lang={'english':'English','chinese':'Chinese','bilingual':'English followed by concise Chinese'}.get(language,'English')
-    sources=[]
-    for i,r in enumerate(rows,1):
-        body=r.get('abstract','').strip()
-        if body:
-            evidence=f"Abstract:\n{body}"
+    lang = {'english': 'English', 'chinese': 'Chinese', 'bilingual': 'English followed by concise Chinese'}.get(language, 'English')
+    sources = []
+    for i, r in enumerate(rows, 1):
+        ev = str(r.get('evidence') or 'metadata-only')
+        card_ex = str(r.get('card_excerpt') or '').strip()
+        notes = str(r.get('user_notes') or '').strip()
+        body = str(r.get('abstract') or '').strip()
+        if card_ex:
+            ev_label = 'Research Card'
+            evidence = f"Structured Research Card excerpt:\n{card_ex}"
+            if notes:
+                evidence += f"\nUser Notes:\n{notes[:800]}"
+        elif body:
+            ev_label = 'Abstract'
+            evidence = f"Abstract:\n{body}"
+            if notes:
+                evidence += f"\nUser Notes:\n{notes[:800]}"
         else:
-            evidence="No abstract is available. Use title/year metadata only and do not infer study details."
-        author_names=_author_names(r)
-        authors='; '.join(author_names) if author_names else 'Not available in Zotero metadata'
-        tags=r.get('tags') or []
-        if isinstance(tags,list): tags=', '.join((x.get('tag','') if isinstance(x,dict) else str(x)) for x in tags if (x.get('tag','') if isinstance(x,dict) else str(x)))
-        sources.append(f"SOURCE [{i}]\nTitle: {r['title']}\nAuthors: {authors}\nYear: {r.get('year','')}\nDOI: {r.get('doi','') or 'Not stated'}\nTags: {tags or 'None'}\nEvidence level: {r.get('evidence','abstract')}\n{evidence}")
-    hist=''
+            ev_label = 'Metadata only'
+            evidence = "No abstract or Research Card is available. Use title/year metadata only and do not infer study details."
+            if notes:
+                evidence += f"\nUser Notes:\n{notes[:800]}"
+        author_names = _author_names(r)
+        authors = '; '.join(author_names) if author_names else 'Not available in library metadata'
+        tags = r.get('tags') or []
+        if isinstance(tags, list):
+            tags = ', '.join((x.get('tag', '') if isinstance(x, dict) else str(x)) for x in tags if (x.get('tag', '') if isinstance(x, dict) else str(x)))
+        sources.append(
+            f"SOURCE [{i}]\nTitle: {r['title']}\nAuthors: {authors}\nYear: {r.get('year', '')}\n"
+            f"DOI: {r.get('doi', '') or 'Not stated'}\nTags: {tags or 'None'}\nEvidence level: {ev_label} ({ev})\n{evidence}"
+        )
+    hist = ''
     if history:
-        lines=[]
-        for i,t in enumerate(history,1):
-            lines.append(f"Prior turn {i}: Q={t.get('question','')} | A excerpt={t.get('answer','')} | cited={'; '.join(t.get('cited_titles') or [])}")
-        hist='\nCOMPACT CONVERSATION CONTEXT (no prior abstracts; use only to resolve follow-up references):\n'+'\n'.join(lines)+'\n'
+        lines = []
+        for i, t in enumerate(history, 1):
+            lines.append(f"Prior turn {i}: Q={t.get('question', '')} | A excerpt={t.get('answer', '')} | cited={'; '.join(t.get('cited_titles') or [])}")
+        hist = '\nCOMPACT CONVERSATION CONTEXT (use only to resolve follow-up references):\n' + '\n'.join(lines) + '\n'
     return f"""You are the Knowledge Agent for ONE researcher's local literature library.
-Answer using ONLY the supplied title/abstract/metadata evidence. Never claim to have read a PDF or full Research Card in this task.
-Do not use outside knowledge as evidence and do not invent facts. If the abstracts are insufficient, state what cannot be established.
+Answer using ONLY the supplied source evidence (Research Card excerpts, abstracts, user notes, or metadata). Respect each source's stated evidence level and never imply full-text reading for Abstract or Metadata-only sources.
+Do not use outside knowledge as evidence and do not invent facts. If the supplied evidence is insufficient, state what cannot be established.
 Synthesize across papers rather than summarizing each separately unless asked.
 Use inline citations like [1], [2]. Every substantive paper-specific claim must have a citation.
-Treat abstract evidence as preliminary: do not overstate methods, numerical results, limitations, or causal conclusions beyond what the abstract explicitly supports.
+Do not overstate methods, numerical results, limitations, or causal conclusions beyond what the supplied evidence explicitly supports.
 Output language: {lang}.
 Use concise Markdown headings/bullets when they improve readability.
 Normally discuss each source once under its single most relevant category. If it is relevant elsewhere, cross-reference it briefly instead of repeating a full description.
-Specific numbers, performance metrics, sample sizes, effect sizes, and mechanistic claims may be stated ONLY when they appear explicitly in the supplied abstract/metadata. Otherwise omit them or state that the abstract does not establish them.
+Specific numbers, performance metrics, sample sizes, effect sizes, and mechanistic claims may be stated ONLY when they appear explicitly in the supplied source text.
 
 {hist}\nQUESTION\n{question}\n\n""" + '\n\n'.join(sources)
