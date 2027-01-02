@@ -185,6 +185,20 @@ def _scope_items(cache, collection_key=None, include_subcollections=True):
     return [r for r in items if keys.intersection(set(r.get('collection_keys') or []))]
 
 
+_NON_LATIN_RE = re.compile(
+    r'[\u0400-\u04ff\u0590-\u06ff\u0900-\u0dff\u0e00-\u0eff'
+    r'\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]'
+)
+
+CROSS_LINGUAL_VEC_FLOOR = 0.46
+CROSS_LINGUAL_REL_RATIO = 0.84
+CROSS_LINGUAL_VEC_CEIL = 0.75
+
+
+def _has_non_latin(text):
+    return bool(_NON_LATIN_RE.search(str(text or '')))
+
+
 def retrieve(cache, question, limit=8, collection_key=None, include_subcollections=True, prefilter_limit=40, threshold=28, vector_scores=None):
     """Hybrid local retrieval (0 generative LLM calls): BM25 + optional local-vector RRF.
 
@@ -224,6 +238,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     stripped_q = re.sub(r'tag\s*:\s*(?:"[^"]+"|[^\s]+)', ' ', stripped_q, flags=re.I)
     stripped_q = re.sub(r'year\s*:\s*\d{4}(?:\s*-\s*\d{4})?', ' ', stripped_q, flags=re.I)
     stripped_q = re.sub(r'(?:doi\s*:\s*)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+', ' ', stripped_q, flags=re.I)
+    is_non_latin = _has_non_latin(stripped_q)
     q = _tokens(stripped_q)
     if not q and items and any(structured.values()):
         out = []
@@ -240,7 +255,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     vec_map = {str(k): float(v) for k, v in (vector_scores or {}).items()} if isinstance(vector_scores, dict) else {}
     has_vectors = bool(vec_map)
     if (not q and not has_vectors) or not items:
-        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'filters': structured, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25'}
+        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'filters': structured, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25', 'cross_lingual_mode': False}
 
     # Stage 1: lexical prefilter across metadata, tags, Research Card keywords/sections, and My Notes.
     qset = set(q)
@@ -283,7 +298,9 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
             reverse=True,
         )
         best_vs = in_scope_vecs[0][1] if in_scope_vecs else 0.0
-        zero_lex_floor = max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
+        exp_abs_floor = CROSS_LINGUAL_VEC_FLOOR if is_non_latin else VEC_ABS_FLOOR
+        exp_rel_ratio = CROSS_LINGUAL_REL_RATIO if (is_non_latin or not stage1_by_key) else VEC_REL_RATIO
+        zero_lex_floor = max(exp_abs_floor, best_vs * exp_rel_ratio)
         for ik, vs in in_scope_vecs:
             if ik in pool_by_key:
                 if vs >= 0.30:
@@ -294,7 +311,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
                     pool_by_key[ik] = (0.0, item_lookup[ik])
 
     if not pool_by_key:
-        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25'}
+        return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25', 'cross_lingual_mode': bool(has_vectors and (is_non_latin or not stage1_by_key))}
 
     # Stage 2: BM25 across abstract + Research Card + My Notes.
     docs = []; df = Counter()
@@ -321,6 +338,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     lex_scored.sort(key=lambda x: x[0], reverse=True)
     lex_rank = {ik: idx for idx, (rs, _, ik, _, _) in enumerate(lex_scored, 1) if rs > 0}
     vec_rank = {ik: idx for idx, (ik, _) in enumerate(vec_ranked, 1)}
+    cross_lingual_mode = bool(has_vectors and (is_non_latin or not lex_rank))
 
     combined = []
     if has_vectors and vec_rank:
@@ -336,21 +354,32 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
         # Use RRF for candidate recall; filter by threshold and sort strictly by final relevance desc.
         combined.sort(key=lambda x: (x[0], x[2], x[3]), reverse=True)
         out = []
-        zero_lex_floor = max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
+        cl_floor = max(CROSS_LINGUAL_VEC_FLOOR, best_vs * CROSS_LINGUAL_REL_RATIO)
+        zero_lex_floor = cl_floor if cross_lingual_mode else max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
         for _rrf, coverage, vsim, raw_score, has_lex, row, abstract in combined:
             if not has_lex and vsim < zero_lex_floor:
                 continue
-            if has_lex and vsim > 0 and coverage < 0.25 and raw_score < 2.5 and vsim < VEC_ABS_FLOOR:
+            if has_lex and vsim > 0 and coverage < 0.25 and raw_score < 2.5 and vsim < (CROSS_LINGUAL_VEC_FLOOR if cross_lingual_mode else VEC_ABS_FLOOR):
                 continue
             vec_score = max(0.0, min(100.0, (vsim - 0.25) / 0.65 * 100.0))
             lex_score = min(100.0, coverage * 62.0 + min(38.0, raw_score * 3.2))
             if not has_lex:
-                relevance = round(vec_score, 1)
+                std_rel = round(vec_score, 1)
             elif vsim > 0:
                 hi, lo = (lex_score, vec_score) if lex_score >= vec_score else (vec_score, lex_score)
-                relevance = round(min(100.0, hi * 0.75 + lo * 0.25), 1)
+                std_rel = round(min(100.0, hi * 0.75 + lo * 0.25), 1)
             else:
-                relevance = round(lex_score, 1)
+                std_rel = round(lex_score, 1)
+            if cross_lingual_mode and vsim >= cl_floor:
+                if vsim <= CROSS_LINGUAL_VEC_CEIL:
+                    norm = (vsim - CROSS_LINGUAL_VEC_FLOOR) / max(1e-9, (CROSS_LINGUAL_VEC_CEIL - CROSS_LINGUAL_VEC_FLOOR))
+                    cl_rel = round(80.0 + max(0.0, norm) * 19.0, 1)
+                else:
+                    cl_rel = round(min(99.5, 99.0 + (vsim - CROSS_LINGUAL_VEC_CEIL) * 2.0), 1)
+                # Mixed CJK + English queries take max so they are never penalized vs pure-CJK queries.
+                relevance = max(std_rel, cl_rel)
+            else:
+                relevance = std_rel
             if relevance < float(threshold):
                 continue
             ev = _evidence_level(row)
@@ -364,7 +393,7 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
             })
         out.sort(key=lambda r: (float(r.get('relevance') or 0.0), float(r.get('vector_similarity') or 0.0)), reverse=True)
         out = out[: max(1, int(limit))]
-        return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf'}
+        return out, {'screened': screened_total, 'prefiltered': len(pool_by_key), 'eligible': len(out), 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf', 'cross_lingual_mode': cross_lingual_mode}
 
     # Pure BM25 fallback (no local embedding backend configured or available).
     top = lex_scored[0][0] if lex_scored else 1.0

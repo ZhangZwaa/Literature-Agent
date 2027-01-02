@@ -65,6 +65,7 @@ def _init_schema(c):
         url TEXT NOT NULL DEFAULT '',
         abstract TEXT NOT NULL DEFAULT '',
         item_type TEXT NOT NULL DEFAULT 'journalArticle',
+        doc_type TEXT NOT NULL DEFAULT 'published',
         date_added TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT '',
         source_origin TEXT NOT NULL DEFAULT 'manual',
@@ -128,6 +129,8 @@ def _init_schema(c):
     cols = {r['name'] for r in c.execute("PRAGMA table_info(items)").fetchall()}
     if 'pmcid' not in cols:
         c.execute("ALTER TABLE items ADD COLUMN pmcid TEXT NOT NULL DEFAULT ''")
+    if 'doc_type' not in cols:
+        c.execute("ALTER TABLE items ADD COLUMN doc_type TEXT NOT NULL DEFAULT 'published'")
     c.execute('CREATE INDEX IF NOT EXISTS idx_items_pmcid ON items(pmcid)')
 
 

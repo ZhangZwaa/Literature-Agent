@@ -214,3 +214,10 @@ sub,sup{line-height:0}
 .attentionRowMain{flex:1;min-width:0;cursor:pointer}
 .attentionRowMain:hover{color:#1769e0}
 .attentionRowActions{display:flex;align-items:center;gap:6px;flex:0 0 auto;flex-wrap:wrap}
+
+/* v2.4.3 inline code chips, Knowledge History header, manuscript/local doc badges */
+.inlineCode{background:#f1f5f9;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.9em;color:#1e293b}
+.knowledgeHistoryHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 4px 7px;border-bottom:1px solid #e8ebee;margin-bottom:4px;font-size:12.5px;color:#334155}
+.paperBadge.manuscriptBadge{background:#fef3c7;color:#92400e}
+.paperBadge.localDocBadge{background:#e2e8f0;color:#334155}
+

@@ -34,7 +34,15 @@ DEFAULT_COLLECTIONS = [
 ]
 UNFILED_KEY = "__unfiled__"
 AI_TAG = "ai-summarized"
-_USER_AGENT = "Literature-Agent/2.0 (local-first research tool)"
+VALID_DOC_TYPES = ("published", "manuscript", "local_doc")
+_USER_AGENT = "Literature-Agent/2.4.3 (local-first research tool)"
+
+
+def normalize_doc_type(value, default="published"):
+    v = str(value or "").strip().lower()
+    if v in VALID_DOC_TYPES:
+        return v
+    return default
 
 
 def _now_iso():
@@ -673,6 +681,7 @@ def extract_pdf_metadata(
         "abstract": "",
         "page_count": inspected["page_count"],
         "metadata_warning": "",
+        "online_match_found": False,
     }
 
     if online_lookup:
@@ -736,6 +745,7 @@ def extract_pdf_metadata(
                 pass
 
         if found:
+            meta["online_match_found"] = True
             for k in ("title", "authors", "year", "published", "journal", "doi", "pmid", "pmcid", "arxiv_id", "url", "abstract"):
                 val = found.get(k)
                 if k == "authors" and val:
@@ -1271,6 +1281,7 @@ class LocalLibrary:
         has_pdf = any(self._resolve_attachment_path(a["file_path"]).is_file() for a in atts)
         summarized = bool(card) or any(t.lower() == AI_TAG.lower() for t in tags)
         pmcid = normalize_pmcid(d.get("pmcid") or "")
+        doc_type = normalize_doc_type(d.get("doc_type") or "published")
         return {
             "key": ik,
             "item_key": ik,
@@ -1293,6 +1304,7 @@ class LocalLibrary:
             "abstract": d["abstract"] or "",
             "extra": "",
             "item_type": d["item_type"] or "journalArticle",
+            "doc_type": doc_type,
             "date_added": d["date_added"] or "",
             "updated_at": d["updated_at"] or "",
             "source_origin": d["source_origin"] or "manual",
@@ -1332,6 +1344,7 @@ class LocalLibrary:
             url = pmc_article_url(pmcid)
         abstract = str(meta.get("abstract") or meta.get("abstractNote") or "").strip()
         item_type = str(meta.get("item_type") or meta.get("itemType") or "journalArticle").strip() or "journalArticle"
+        doc_type = normalize_doc_type(meta.get("doc_type") or "published")
         user_notes = str(meta.get("user_notes") or "").strip()
         clean_tags = _normalize_tags(tags if tags is not None else meta.get("tags"))
         clean_cols = [str(k).strip() for k in (collection_keys or []) if str(k).strip()]
@@ -1360,6 +1373,9 @@ class LocalLibrary:
                     ):
                         if val and not str(cur[col] if col in cur.keys() else "").strip():
                             updates[col] = val
+                    cur_doc_type = normalize_doc_type(cur["doc_type"] if "doc_type" in cur.keys() else "published")
+                    if doc_type != "published" and cur_doc_type == "published":
+                        updates["doc_type"] = doc_type
                     if authors and (not cur["authors_json"] or cur["authors_json"] == "[]"):
                         updates["authors_json"] = json.dumps(authors, ensure_ascii=False)
                     if updates:
@@ -1391,8 +1407,8 @@ class LocalLibrary:
             c.execute(
                 """INSERT INTO items(
                     item_key, paper_id, title, authors_json, year, published, journal,
-                    doi, pmid, pmcid, arxiv_id, url, abstract, item_type, date_added, updated_at, source_origin, user_notes
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    doi, pmid, pmcid, arxiv_id, url, abstract, item_type, doc_type, date_added, updated_at, source_origin, user_notes
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ik,
                     pid,
@@ -1408,6 +1424,7 @@ class LocalLibrary:
                     url,
                     abstract,
                     item_type,
+                    doc_type,
                     now,
                     now,
                     str(source_origin or "manual"),
@@ -1458,6 +1475,8 @@ class LocalLibrary:
         for k in ("journal", "url", "abstract", "item_type", "user_notes"):
             if k in fields:
                 allowed[k] = str(fields.get(k) or "").strip()
+        if "doc_type" in fields:
+            allowed["doc_type"] = normalize_doc_type(fields.get("doc_type"))
         if "abstractNote" in fields and "abstract" not in fields:
             allowed["abstract"] = str(fields.get("abstractNote") or "").strip()
         if "doi" in fields or "DOI" in fields:
@@ -2026,6 +2045,7 @@ class LocalLibrary:
                 else:
                     no_pdf += 1
                 pmcid_val = normalize_pmcid(r["pmcid"] if "pmcid" in r.keys() else "")
+                doc_type_val = normalize_doc_type(r["doc_type"] if "doc_type" in r.keys() else "published")
                 row = {
                     "key": ik,
                     "action_key": ik,
@@ -2054,6 +2074,7 @@ class LocalLibrary:
                     "collection_keys": cols,
                     "user_notes": r["user_notes"] or "",
                     "source_origin": r["source_origin"] or "manual",
+                    "doc_type": doc_type_val,
                 }
                 items_map[ik] = row
                 aliases[ik] = ik
@@ -2064,6 +2085,7 @@ class LocalLibrary:
                     "year": row["year"],
                     "summarized": done,
                     "has_pdf": has_pdf,
+                    "doc_type": doc_type_val,
                     "duplicate_count": 1,
                 }
                 if cols:

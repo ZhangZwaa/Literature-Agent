@@ -97,9 +97,16 @@ function _wrapLegacyMathTokens(s){
 function mathEsc(value){
   const raw=String(value||'');
   const katexAvailable=(typeof globalThis!=='undefined'&&globalThis.katex&&typeof globalThis.katex.renderToString==='function');
+  // Protect inline code spans before URL, KaTeX, subscript, and emphasis parsing.
+  const codeBlocks=[];
+  let s=raw.replace(/`([^`\n]+)`/g,(_,code)=>{
+    const idx=codeBlocks.length;
+    codeBlocks.push(`<code class="inlineCode">${esc(code)}</code>`);
+    return `\x00CODE${idx}\x00`;
+  });
   // Protect raw URLs before KaTeX or legacy subscript parsing.
   const urls=[];
-  let s=raw.replace(/https?:\/\/[^\s<>"'()]+(?:\([^\s<>"']*\)[^\s<>"'()]*)*/g,(u)=>{
+  s=s.replace(/https?:\/\/[^\s<>"'()]+(?:\([^\s<>"']*\)[^\s<>"'()]*)*/g,(u)=>{
     const idx=urls.length;urls.push(u);return `\x00URL${idx}\x00`;
   });
   const katexBlocks=[];
@@ -154,14 +161,16 @@ function mathEsc(value){
   s=_wrapLegacyMathTokens(s);
   s=s.replace(/\x00URL(\d+)\x00/g,(_,i)=>esc(urls[Number(i)]||''));
   s=s.replace(/\x00KATEX(\d+)\x00/g,(_,i)=>katexBlocks[Number(i)]||'');
+  s=s.replace(/\x00CODE(\d+)\x00/g,(_,i)=>codeBlocks[Number(i)]||'');
   return s;
 }
 function applyInlineEmphasis(htmlStr){
   let s=String(htmlStr||'');
   const tags=[];
   const stash=(m)=>{const idx=tags.length;tags.push(m);return `\x00TAG${idx}\x00`;};
-  // Stash KaTeX blocks FIRST so asterisks inside formulas (e.g. $x^*$) are never italicized.
+  // Stash KaTeX, inline code, and anchor blocks FIRST so inner asterisks/underscores are untouched.
   s=s.replace(/<!--katex-->[\s\S]*?<!--\/katex-->/g,stash);
+  s=s.replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi,stash);
   s=s.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi,stash);
   s=s.replace(/<[^>]+>/g,stash);
   s=s.replace(/\*\*([^*\n]+?)\*\*/g,'<strong>$1</strong>');
@@ -189,8 +198,9 @@ function formatCardBody(text){
   let s=mathEsc(text||'');
   const links=[];
   const stashLink=(html)=>{const idx=links.length;links.push(html);return `\x00LINK${idx}\x00`;};
-  // Stash KaTeX blocks so URL detection or emphasis never alters formula markup.
+  // Stash KaTeX and inline code blocks so URL detection or emphasis never alters them.
   s=s.replace(/<!--katex-->[\s\S]*?<!--\/katex-->/g,stashLink);
+  s=s.replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi,stashLink);
   // Markdown links [label](https://...)
   s=s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s<>"')]+)\)/g,(_,label,url)=>{
     return stashLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
@@ -224,7 +234,11 @@ function formatCardBody(text){
     para.push(line);
   }
   flushBullets();flushPara();
-  return out.join('').replace(/\x00LINK(\d+)\x00/g,(_,i)=>links[Number(i)]||'');
+  let html=out.join('');
+  for(let i=0;i<2;i++){
+    html=html.replace(/\x00LINK(\d+)\x00/g,(_,i)=>links[Number(i)]||'');
+  }
+  return html;
 }
 function formatLocalTimestamp(v){
   const raw=String(v||'').trim();

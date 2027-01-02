@@ -19,13 +19,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.4.2"
+SERVER_VERSION = "2.4.3"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.4.2"
+SERVICE_VERSION = "2.4.3"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -63,6 +63,7 @@ from core.local_library import (
     normalize_doi,
     normalize_arxiv,
     normalize_pmid,
+    normalize_doc_type,
     safe_pdf_filename,
 )
 from core.embeddings import (
@@ -135,7 +136,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.4.3"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -1741,6 +1742,13 @@ def knowledge_session_get(sid):
     row=_knowledge_sessions_read().get(sid)
     return (jsonify(ok=True,session=row) if row else (jsonify(ok=False,message='Conversation not found'),404))
 
+@app.delete('/knowledge/sessions')
+def knowledge_sessions_clear_all():
+    db=_knowledge_sessions_read()
+    cleared=len(db)
+    _knowledge_sessions_write({})
+    return jsonify(ok=True,cleared=cleared,message=f'Cleared {cleared} conversation(s)' if cleared else 'No saved conversations to clear')
+
 @app.delete('/knowledge/session/<sid>')
 def knowledge_session_delete(sid):
     db=_knowledge_sessions_read(); existed=sid in db; db.pop(sid,None); _knowledge_sessions_write(db)
@@ -1787,7 +1795,15 @@ def knowledge_enrich_metadata():
                 wanted = {collection_key}
             items = [r for r in items if wanted.intersection(set(r.get("collection_keys") or []))]
 
-        targets = [r for r in items if not str(r.get("abstract") or "").strip() or not str(r.get("doi") or "").strip()]
+        skipped_local_items = [
+            r for r in items if normalize_doc_type(r.get("doc_type") or "published") in ("manuscript", "local_doc")
+        ]
+        eligible_items = [
+            r for r in items if normalize_doc_type(r.get("doc_type") or "published") not in ("manuscript", "local_doc")
+        ]
+        targets = [
+            r for r in eligible_items if not str(r.get("abstract") or "").strip() or not str(r.get("doi") or "").strip()
+        ]
         lib = _lib()
         updated = []
         unchanged = []
@@ -1840,16 +1856,20 @@ def knowledge_enrich_metadata():
         if updated:
             _refresh_dashboard_snapshot()
             _schedule_local_index(only_keys=[u['key'] for u in updated if u.get('key')])
-        already_complete = max(0, len(items) - len(targets))
+        already_complete = max(0, len(eligible_items) - len(targets))
+        skipped_local = len(skipped_local_items)
         msg = (
             f"Metadata enrichment: {len(items)} papers scanned · {already_complete} complete · "
             f"{len(targets)} searched · {len(updated)} enriched · {len(failed)} failed"
         )
+        if skipped_local:
+            msg += f" · {skipped_local} local/manuscript skipped"
         return jsonify(
             ok=True,
             checked=len(targets),
             updated=len(updated),
             already_complete=already_complete,
+            skipped_local=skipped_local,
             conflict_retried=0,
             conflict_resolved=0,
             failed=len(failed),
@@ -2727,7 +2747,7 @@ def item_details(item_key):
             pp=prefix+[n.get('name','')]; paths[n.get('key')]=' -> '.join(pp); walk(n.get('children') or [],pp)
     walk(x.get('tree') or [])
     locs=[paths.get(k,k) for k in row.get('collection_keys',[]) if k in paths]
-    fields=('key','title','year','published','date_added','journal','doi','pmid','pmcid','pmc_url','arxiv_id','url','abstract','user_notes','summarized','has_pdf','authors','tags')
+    fields=('key','title','year','published','date_added','journal','doi','pmid','pmcid','pmc_url','arxiv_id','url','abstract','doc_type','user_notes','summarized','has_pdf','authors','tags')
     return jsonify(ok=True,item={k:row.get(k) for k in fields},locations=locs,has_card=bool(row.get('card')))
 
 @app.get('/item/<item_key>/memory')
@@ -2784,7 +2804,7 @@ def item_memory(item_key):
     return jsonify(ok=True,paper_id=pid,item={
         'key':item_key,'title':row.get('title','Untitled'),'year':row.get('year',''),'published':row.get('published',''),
         'date_added':row.get('date_added',''),'doi':row.get('doi',''),'url':row.get('url',''),'abstract':row.get('abstract',''),
-        'authors':row.get('authors') or [],'tags':row.get('tags') or [],'journal':row.get('journal',''),'pmid':row.get('pmid',''),'pmcid':pmcid_val,'pmc_url':pmc_url_val,'arxiv_id':row.get('arxiv_id',''),'user_notes':row.get('user_notes',''),
+        'authors':row.get('authors') or [],'tags':row.get('tags') or [],'journal':row.get('journal',''),'pmid':row.get('pmid',''),'pmcid':pmcid_val,'pmc_url':pmc_url_val,'arxiv_id':row.get('arxiv_id',''),'doc_type':normalize_doc_type(row.get('doc_type') or 'published'),'user_notes':row.get('user_notes',''),
         'has_pdf':has_pdf,'has_card':has_card,'card_evidence':evidence_level,'locations':locs,'in_inbox':in_inbox,
         'classifications':mem.get('classifications') or {},'card':row.get('card'),'zotero_keys':row.get('zotero_keys') or [item_key],'duplicate_count':int(row.get('duplicate_count') or 1)
     },activity=activity,comparisons=comparisons,related_count=related_count,next_action=next_action,filing_recommendations=filing_recs)
@@ -3017,6 +3037,7 @@ def library_add_item():
         'abstract': str(data.get('abstract') or '').strip(),
         'user_notes': str(data.get('user_notes') or '').strip(),
         'item_type': str(data.get('item_type') or 'journalArticle').strip() or 'journalArticle',
+        'doc_type': normalize_doc_type(data.get('doc_type') or 'published'),
     }
     source_origin = 'manual'
     if doi:
@@ -3092,7 +3113,14 @@ def library_upload_pdf():
         return jsonify(ok=False, message='Please select at least one PDF file'), 400
     raw_cols = request.form.get('collection_keys', '').strip()
     collection_keys = [x.strip() for x in raw_cols.split(',') if x.strip()] if raw_cols else []
-    online_lookup = str(request.form.get('online_lookup', 'true')).lower() not in ('0', 'false', 'no')
+    is_manuscript = str(request.form.get('is_manuscript', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+    req_doc_type = normalize_doc_type(request.form.get('doc_type') or ('manuscript' if is_manuscript else 'published'))
+    if is_manuscript and req_doc_type == 'published':
+        req_doc_type = 'manuscript'
+    is_local_doc = req_doc_type in ('manuscript', 'local_doc')
+    online_lookup = (not is_local_doc) and (str(request.form.get('online_lookup', 'true')).lower() not in ('0', 'false', 'no'))
+    title_override = str(request.form.get('title_override') or '').strip() if len(files) == 1 else ''
+    source_origin = 'manuscript_upload' if is_local_doc else 'pdf_upload'
 
     lib = _lib()
     storage_dir = lib.get_pdf_storage_dir(read_settings())
@@ -3117,10 +3145,18 @@ def library_upload_pdf():
                     errors.append({'filename': fname, 'error': 'File is not a valid PDF'})
                     continue
             meta = extract_pdf_metadata(tmp_path, fallback_filename=fname, online_lookup=online_lookup)
+            meta['doc_type'] = req_doc_type
+            if title_override:
+                meta['title'] = title_override
+            note = ''
+            if is_local_doc:
+                note = 'Imported as unpublished manuscript / local document (online lookup skipped).'
+            elif online_lookup and not meta.get('online_match_found'):
+                note = 'No online publication record found; imported from PDF metadata/filename.'
             item, is_dup = lib.add_item(
                 meta,
                 collection_keys=collection_keys,
-                source_origin='pdf_upload',
+                source_origin=source_origin,
                 deduplicate=True,
                 settings=read_settings(),
             )
@@ -3138,8 +3174,10 @@ def library_upload_pdf():
                 'filename': fname,
                 'duplicate': is_dup,
                 'doi': item.get('doi', ''),
+                'doc_type': item.get('doc_type', req_doc_type),
                 'page_count': att.get('page_count', 0),
                 'metadata_warning': str(meta.get('metadata_warning') or ''),
+                'note': note,
             })
         except Exception as exc:
             errors.append({'filename': fname, 'error': f'{type(exc).__name__}: {exc}'})
@@ -3156,12 +3194,13 @@ def library_upload_pdf():
     if not results and errors:
         return jsonify(ok=False, message=errors[0]['error'], errors=errors, results=[]), 400
     warnings = [r['metadata_warning'] for r in results if r.get('metadata_warning')]
+    notes = [r['note'] for r in results if r.get('note')]
     msg = f"Uploaded {len(results)} PDF(s)"
     if warnings:
         msg += f" · {len(warnings)} metadata warning(s)"
     if errors:
         msg += f" · {len(errors)} failed"
-    return jsonify(ok=True, message=msg, results=results, warnings=warnings, errors=errors)
+    return jsonify(ok=True, message=msg, results=results, warnings=warnings, notes=notes, errors=errors)
 
 
 def _validate_upload_token(token):
@@ -4920,6 +4959,24 @@ def item_citations(item_key):
         sort_by=str(request.args.get('sort') or 'citations').strip().lower()
         if sort_by not in ('citations','year'): sort_by='citations'
         limit=max(1,min(50,int(request.args.get('limit') or 30)))
+        doc_type = normalize_doc_type(target.get('doc_type') or 'published')
+        has_pub_id = bool(
+            normalize_doi(target.get('doi') or '')
+            or normalize_pmid(target.get('pmid') or '')
+            or normalize_arxiv(target.get('arxiv_id') or '')
+        )
+        if doc_type in ('manuscript', 'local_doc') and not has_pub_id:
+            return jsonify(
+                ok=True,
+                item_key=canonical,
+                resolved=False,
+                skipped_reason='manuscript',
+                work=None,
+                references=[],
+                cited_by=[],
+                sort=sort_by,
+                gemini_calls=0,
+            )
         data=_openalex_fetch_citations(target,sort=sort_by,limit=limit)
         doi_map={}; title_map={}
         for k,r in items.items():
@@ -5002,11 +5059,13 @@ def _startup_self_check():
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/comparison/<cid>','/library/comparison/<cid>/version/<int:version>','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/version/<int:version>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/comparison/<cid>','/library/comparison/<cid>/version/<int:version>','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/version/<int:version>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/knowledge/sessions','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:
         raise RuntimeError('Local LLM routes missing: '+', '.join(missing_routes))
+    if not any(r.rule=='/knowledge/sessions' and 'DELETE' in (r.methods or set()) for r in app.url_map.iter_rules()):
+        raise RuntimeError('Local LLM routes missing: DELETE /knowledge/sessions')
     # Guard against frontend regression: Watch Agent is required because Local LLM watch_compile
     # has no useful UI without these controls.
     dashboard_text=(TEMPLATE_DIR / 'dashboard.html').read_text(encoding='utf-8')

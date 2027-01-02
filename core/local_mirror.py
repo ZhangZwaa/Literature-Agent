@@ -383,6 +383,7 @@ class LocalMirror:
                     "date_added": item.get("date_added", ""),
                     "updated_at": item.get("updated_at", ""),
                     "source_origin": item.get("source_origin", ""),
+                    "doc_type": item.get("doc_type", "published"),
                     "user_notes": item.get("user_notes", ""),
                 }
                 user_notes_text = str(item.get("user_notes") or "").strip()

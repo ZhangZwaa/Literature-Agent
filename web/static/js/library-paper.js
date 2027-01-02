@@ -160,11 +160,13 @@ function paperTagsHtml(tags){let a=(tags||[]).map(x=>typeof x==='string'?x:(x.ta
 async function addPaperTag(){if(!selectedKey)return;let t=prompt('Add tag:');if(t===null||!t.trim())return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',tag:t.trim()})});showToast('Added tag: '+t.trim(),'ok');await selectItem(selectedKey)}catch(e){showToast('Could not add tag: '+e.message,'err')}}
 async function removePaperTag(t){if(!selectedKey||!t)return;try{await api('/item/'+encodeURIComponent(selectedKey)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',tag:t})});showToast('Removed tag: '+t,'ok');await selectItem(selectedKey)}catch(e){showToast('Could not remove tag: '+e.message,'err')}}
 
-function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._currentPaperPmcUrl=r.pmc_url||'';window._paperNextAction=na;window._currentPaperHasPdfOrPmc=!!(r.has_pdf||r.pmcid);window._currentPaperCanAnalyze=!!(r.has_pdf||r.pmcid||String(r.abstract||'').trim().length>=80);
-let badges=[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':(r.card_evidence==='full_text_xml'?'PMC XML Card':'Research Card')):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
+function renderPaperMemory(x){ensurePaperExpandButton();let r=x.item||{},c=r.card||{},cl=r.classifications||{},na=x.next_action||{};let docType=String(r.doc_type||'published').toLowerCase();let isLocalDoc=(docType==='manuscript'||docType==='local_doc');selectedTitleText=r.title||selectedTitleText;locPaperTitle.textContent=selectedTitleText;inlineCardTitle.textContent=selectedTitleText;window._currentPaperMeta={published:r.published||'',date_added:r.date_added||'',year:r.year||''};window._currentPaperPmcUrl=r.pmc_url||'';window._paperNextAction=na;window._currentPaperHasPdfOrPmc=!!(r.has_pdf||r.pmcid);window._currentPaperCanAnalyze=!!(r.has_pdf||r.pmcid||String(r.abstract||'').trim().length>=80);
+let docBadge=docType==='manuscript'?'<span class="paperBadge manuscriptBadge">Manuscript</span>':(docType==='local_doc'?'<span class="paperBadge localDocBadge">Local Doc</span>':'');
+let badges=docBadge+[r.year||'',r.has_pdf?'PDF':'No PDF',r.has_card?(r.card_evidence==='abstract'?'Abstract Card':(r.card_evidence==='full_text_xml'?'PMC XML Card':'Research Card')):'No Card',Number(r.duplicate_count||1)>1?('Possible duplicate · '+r.duplicate_count+' records'):''].filter(Boolean).map(v=>`<span class="paperBadge">${esc(v)}</span>`).join('');
 let cls=[cl.paper_type,cl.research_area].filter(Boolean).map(v=>`<span class="paperBadge subtle">${esc(v)}</span>`).join('');
+let doiFact=(isLocalDoc&&!r.doi)?'':`<div><b>DOI</b> ${esc(r.doi||'Unavailable')}</div>`;
 let pmcFact=r.pmcid?`<div><b>PMC</b> ${esc(r.pmcid)}${r.pmc_url?` · <a href="${esc(r.pmc_url)}" target="_blank" rel="noopener noreferrer">Open on PMC</a>`:''}</div>`:'';
-paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div class="paperFacts"><div><b>Authors</b> ${paperAuthorsHtml(r.authors||[])}</div><div><b>DOI</b> ${esc(r.doi||'Unavailable')}</div>${pmcFact}<div><b>Location</b> ${esc((r.locations||[]).join(' · ')||'Unfiled')}</div><div><b>Tags</b> ${paperTagsHtml(r.tags||[])}</div></div><details class="paperAbstract"><summary><b>Abstract</b></summary><div>${mathEsc(r.abstract||'No abstract available.')}</div></details>`;
+paperOverview.innerHTML=`<div class="paperBadges">${badges}${cls}</div><div class="paperFacts"><div><b>Authors</b> ${paperAuthorsHtml(r.authors||[])}</div>${doiFact}${pmcFact}<div><b>Location</b> ${esc((r.locations||[]).join(' · ')||'Unfiled')}</div><div><b>Tags</b> ${paperTagsHtml(r.tags||[])}</div></div><details class="paperAbstract"><summary><b>Abstract</b></summary><div>${mathEsc(r.abstract||'No abstract available.')}</div></details>`;
 let nb=document.getElementById('paperNotesBox'),ni=document.getElementById('paperNotesInput'),nm=document.getElementById('paperNotesMsg');
 if(nb&&ni){nb.style.display='block';ni.value=r.user_notes||'';if(nm)nm.textContent=''}
 let acts=x.activity||[], comps=x.comparisons||[];paperActivity.style.display='block';paperActivity.innerHTML=`<div class="paperSectionTitle">Activity</div>${acts.length?acts.map(a=>`<div class="paperActivityRow">✓ ${esc(a.label)}</div>`).join(''):'<div class="muted">No saved analyses yet.</div>'}${comps.length?`<div class="paperComparisonLinks">${comps.map(q=>`<a onclick="openSavedComparison('${q.id}')">${esc(q.label)}</a>`).join('')}</div>`:''}<div class="paperNext"><b>Next</b> ${esc(na.reason||'')}</div>`;
@@ -364,9 +366,32 @@ function _populateAddFolderSelect(){
   sel.innerHTML='<option value="">Default Inbox</option>'+collectionRows.filter(r=>r.key!=='__unfiled__').map(r=>`<option value="${esc(r.key)}">${esc(r.path)}</option>`).join('');
   if([...sel.options].some(o=>o.value===prev))sel.value=prev;
 }
+function toggleUploadManuscriptMode(){
+  let ms=!!(document.getElementById('addPdfManuscript')||{}).checked;
+  let onlineEl=document.getElementById('addPdfOnline');
+  let overrideRow=document.getElementById('addPdfTitleOverrideRow');
+  if(onlineEl){
+    if(ms){
+      if(onlineEl.dataset.prevChecked===undefined)onlineEl.dataset.prevChecked=onlineEl.checked?'1':'0';
+      onlineEl.checked=false;
+      onlineEl.disabled=true;
+    }else{
+      onlineEl.disabled=false;
+      if(onlineEl.dataset.prevChecked!==undefined){
+        onlineEl.checked=(onlineEl.dataset.prevChecked==='1');
+        delete onlineEl.dataset.prevChecked;
+      }
+    }
+  }
+  if(overrideRow)overrideRow.style.display=ms?'grid':'none';
+}
 function openAddPaperModal(){
   _populateAddFolderSelect();
   let m=document.getElementById('addPaperMsg');if(m)m.textContent='';
+  let msEl=document.getElementById('addPdfManuscript');if(msEl)msEl.checked=false;
+  let ovEl=document.getElementById('addPdfTitleOverride');if(ovEl)ovEl.value='';
+  let onEl=document.getElementById('addPdfOnline');if(onEl){delete onEl.dataset.prevChecked;onEl.disabled=false;onEl.checked=true}
+  toggleUploadManuscriptMode();
   setAddPaperTab('pdf');
   openModal('addPaperModal');
 }
@@ -384,19 +409,34 @@ async function submitUploadPdfs(){
   let fd=new FormData();
   for(const f of inp.files)fd.append('files',f);
   let onlineEl=document.getElementById('addPdfOnline');
-  fd.append('online_lookup',(onlineEl&&!onlineEl.checked)?'false':'true');
+  let msEl=document.getElementById('addPdfManuscript');
+  let ovEl=document.getElementById('addPdfTitleOverride');
+  let isMs=!!(msEl&&msEl.checked);
+  fd.append('online_lookup',(!isMs&&(!onlineEl||onlineEl.checked))?'true':'false');
+  if(isMs){
+    fd.append('is_manuscript','true');
+    fd.append('doc_type','manuscript');
+    let ov=ovEl?ovEl.value.trim():'';
+    if(ov)fd.append('title_override',ov);
+  }
   let folder=(document.getElementById('addPaperFolder')||{}).value||'';
   if(folder)fd.append('collection_keys',folder);
-  if(m)m.textContent='Uploading and extracting metadata from PDF(s)...';
+  if(m)m.textContent=isMs?'Uploading unpublished manuscript(s)...':'Uploading and extracting metadata from PDF(s)...';
   try{
     let r=await fetch('/library/upload-pdf',{method:'POST',body:fd});
     let x=await r.json();
     if(!r.ok||x.ok===false)throw Error(x.message||x.error||('HTTP '+r.status));
     let warn=(x.warnings||[])[0]||'';
-    if(m)m.textContent=warn?((x.message||'Uploaded')+' · '+warn):(x.message||'Uploaded');
+    let note=(x.notes||[])[0]||'';
+    let summaryText=warn?((x.message||'Uploaded')+' · '+warn):(note?((x.message||'Uploaded')+' · '+note):(x.message||'Uploaded'));
+    if(m)m.textContent=summaryText;
     inp.value='';
+    if(msEl)msEl.checked=false;
+    if(ovEl)ovEl.value='';
+    let onEl=document.getElementById('addPdfOnline');if(onEl){delete onEl.dataset.prevChecked;onEl.disabled=false;onEl.checked=true}
+    toggleUploadManuscriptMode();
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
-    showToast(warn?((x.message||'Uploaded')+' · '+warn):(x.message||'PDF uploaded'),warn?'warn':'ok');
+    showToast(summaryText,warn?'warn':(note?'info':'ok'));
     if((x.results||[]).length===1&&x.results[0].item_key){closeModal('addPaperModal');await selectItem(x.results[0].item_key)}
   }catch(e){if(m)m.textContent='Error: '+e.message;showToast('PDF upload failed: '+e.message,'err')}
 }
@@ -582,6 +622,7 @@ async function openEditPaperModal(){
     let x=await api('/item/'+encodeURIComponent(selectedKey)+'/details');
     let r=x.item||{};
     document.getElementById('editTitle').value=r.title||'';
+    let dtEl=document.getElementById('editDocType');if(dtEl)dtEl.value=r.doc_type||'published';
     document.getElementById('editAuthors').value=(r.authors||[]).map(a=>typeof a==='string'?a:(a.name||'')).filter(Boolean).join('; ');
     document.getElementById('editYear').value=r.year||'';
     document.getElementById('editPublished').value=r.published||'';
@@ -601,8 +642,10 @@ async function submitEditPaper(){
   let title=document.getElementById('editTitle').value.trim();
   if(!title){if(m)m.textContent='Title is required.';return}
   let authorsRaw=document.getElementById('editAuthors').value.trim();
+  let dtEl=document.getElementById('editDocType');
   let payload={
     title,
+    doc_type:dtEl?dtEl.value:'published',
     authors:authorsRaw?authorsRaw.split(/[;\n]+/).map(s=>s.trim()).filter(Boolean):[],
     year:document.getElementById('editYear').value.trim(),
     published:document.getElementById('editPublished').value.trim(),
@@ -785,6 +828,11 @@ async function loadCitations(){
     let x=await api('/item/'+encodeURIComponent(_citationsState.itemKey)+'/citations?sort='+encodeURIComponent(sortVal)+'&limit=30');
     _citationsState.data=x;
     if(!x.resolved){
+      if(x.skipped_reason==='manuscript'){
+        if(mEl)mEl.textContent='Citation lookup skipped for unpublished manuscript / local document.';
+        if(lEl)lEl.innerHTML='<div class="muted" style="padding:10px">Add a DOI, PMID, or arXiv ID (or switch Document Type to Published Paper) to look up OpenAlex citations.</div>';
+        return;
+      }
       if(mEl)mEl.textContent='Could not match this paper in OpenAlex.';
       if(lEl)lEl.innerHTML='<div class="muted" style="padding:10px">Try enriching DOI / metadata first.</div>';
       return;
