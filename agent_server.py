@@ -19,13 +19,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.4.3"
+SERVER_VERSION = "2.5.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.4.3"
+SERVICE_VERSION = "2.5.0"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -50,7 +50,7 @@ LOCAL_LLM_FILE = BASE_DIR / "user" / "local_llm.json"
 PRIMARY_LLM_FILE = BASE_DIR / "user" / "llm.json"
 _cache_lock = threading.Lock()
 _cache_syncing = False
-from core.local_store import usage_summary, usage_history, clear_usage_history, upsert_paper
+from core.local_store import usage_summary, usage_history, clear_usage_history, upsert_paper, record_usage, estimate_tokens
 from core.local_mirror import LocalMirror
 from core.bib_io import parse_references, export_bibtex, export_ris, export_apa
 from core.local_library import (
@@ -90,6 +90,34 @@ from core.roadmap_service import (
     ensure_roadmap_compat,
     roadmap_to_svg,
     roadmap_to_markdown,
+)
+from core.project_service import (
+    VALID_ARTIFACT_TYPES as PROJECT_ARTIFACT_TYPES,
+    VALID_PROJECT_ROLES,
+    VALID_REVIEW_MODES,
+    get_primary_project_root_key,
+    is_project_collection,
+    list_projects,
+    collect_project_roster,
+    get_project_brief,
+    save_project_brief,
+    set_project_paper_role,
+    summarize_project_artifacts,
+    save_project_artifact,
+    get_project_artifact,
+    delete_project_artifact_version,
+    compute_prompt_budget,
+    extract_manuscript_text,
+    build_related_work_prompt,
+    parse_and_validate_related_work,
+    related_work_to_markdown,
+    related_work_to_latex,
+    build_citation_check_prompt,
+    parse_and_validate_citation_check,
+    citation_check_to_markdown,
+    build_peer_review_prompt,
+    parse_and_validate_peer_review,
+    peer_review_to_markdown,
 )
 from core.task_queue import TaskQueueManager
 from core.knowledge_service import (
@@ -136,7 +164,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.4.3"
+APP_VERSION = "2.5.0"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -5014,6 +5042,422 @@ def item_citations(item_key):
         return jsonify(ok=False,error=f'{type(exc).__name__}: {exc}'),500
 
 
+# ------------------------------------------------------------------
+# 04_Projects Research Workbench API (PR 5A)
+# ------------------------------------------------------------------
+
+def _project_ctx_budget():
+    router = _llm_router()
+    eff_side = router.effective_task_routing().get('project_workbench', 'online')
+    lcfg = _local_llm_cfg() or {}
+    return router, eff_side, compute_prompt_budget(eff_side, lcfg.get('num_ctx', 16384))
+
+
+def _project_llm_json(prompt, operation, item_key):
+    router, _eff_side, _budget = _project_ctx_budget()
+    raw_out, used_side, used_model = router.generate_for_task(
+        'project_workbench', prompt, expect_json=True, timeout=180
+    )
+    try:
+        record_usage(operation, used_model, item_key, estimate_tokens(prompt), estimate_tokens(raw_out), 0.0)
+    except Exception:
+        pass
+    return raw_out, used_side, used_model
+
+
+@app.get('/projects')
+def projects_list_api():
+    """List all depth >= 2 project folders under 04_Projects with counts."""
+    try:
+        settings = read_settings()
+        lib = _lib()
+        cache = _read_dashboard_cache()
+        rows = list_projects(lib, cache=cache, settings=settings, db_path=lib.db_path)
+        return jsonify(ok=True, projects=rows, project_root_key=get_primary_project_root_key(lib, settings))
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not list projects: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.get('/projects/<collection_key>')
+def project_detail_api(collection_key):
+    """Return project metadata, brief, paper roster with roles/BibTeX keys, and artifact summary."""
+    try:
+        settings = read_settings()
+        lib = _lib()
+        cache = _read_dashboard_cache()
+        entry, roster = collect_project_roster(lib, collection_key, cache=cache, settings=settings, db_path=lib.db_path)
+        brief = get_project_brief(collection_key, db_path=lib.db_path)
+        summary = summarize_project_artifacts(collection_key, db_path=lib.db_path)
+        return jsonify(ok=True, project=entry, brief=brief, roster=roster, artifacts_summary=summary)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not load project: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.put('/projects/<collection_key>/brief')
+def project_brief_update_api(collection_key):
+    """Save or update a project brief for a 04_Projects subfolder."""
+    data = request.get_json(silent=True) or {}
+    try:
+        settings = read_settings()
+        lib = _lib()
+        ok, _entry = is_project_collection(lib, collection_key, settings)
+        if not ok:
+            return jsonify(ok=False, message='Selected folder must be a project subfolder under 04_Projects.'), 400
+        brief = save_project_brief(collection_key, data, db_path=lib.db_path)
+        return jsonify(ok=True, brief=brief, message='Project brief saved')
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not save brief: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.put('/projects/<collection_key>/role')
+def project_role_update_api(collection_key):
+    """Assign a paper role strictly scoped to (collection_key, item_key)."""
+    data = request.get_json(silent=True) or {}
+    item_key = str(data.get('item_key') or '').strip()
+    role = str(data.get('role') or '').strip().lower()
+    note = str(data.get('note') or '').strip()
+    if not item_key:
+        return jsonify(ok=False, message='item_key is required'), 400
+    if role not in VALID_PROJECT_ROLES:
+        return jsonify(ok=False, message=f"role must be one of: {', '.join(VALID_PROJECT_ROLES)}"), 400
+    try:
+        settings = read_settings()
+        lib = _lib()
+        ok, _entry = is_project_collection(lib, collection_key, settings)
+        if not ok:
+            return jsonify(ok=False, message='Selected folder must be a project subfolder under 04_Projects.'), 400
+        if not lib.get_item(item_key):
+            return jsonify(ok=False, message='Paper not found'), 404
+        rec = set_project_paper_role(collection_key, item_key, role, note=note, db_path=lib.db_path)
+        return jsonify(ok=True, role_record=rec, message='Paper role updated')
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not update role: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.post('/projects/<collection_key>/related-work')
+def project_related_work_api(collection_key):
+    """Generate a versioned Related Work skeleton grounded strictly in project BibTeX keys."""
+    data = request.get_json(silent=True) or {}
+    focus = str(data.get('focus') or '').strip()
+    subset_keys = {str(k).strip() for k in (data.get('item_keys') or []) if str(k).strip()}
+    try:
+        settings = read_settings()
+        lib = _lib()
+        cache = _read_dashboard_cache()
+        entry, roster = collect_project_roster(lib, collection_key, cache=cache, settings=settings, db_path=lib.db_path)
+        if subset_keys:
+            roster_use = [p for p in roster if p['key'] in subset_keys]
+            if not roster_use:
+                return jsonify(ok=False, message='No selected papers belong to this project.'), 400
+        else:
+            roster_use = roster
+        brief = get_project_brief(collection_key, db_path=lib.db_path)
+        _router, _eff_side, budget = _project_ctx_budget()
+        lang = settings.get('output_language', 'english')
+
+        def _run(_progress):
+            prompt = build_related_work_prompt(entry['name'], brief, roster_use, focus=focus, language=lang, budget=budget)
+            raw_out, used_side, used_model = _project_llm_json(prompt, 'project_related_work', collection_key)
+            content = parse_and_validate_related_work(raw_out, roster_use)
+            md = related_work_to_markdown(content, roster_use)
+            latex = related_work_to_latex(content, roster_use)
+            saved = save_project_artifact(
+                collection_key,
+                'related_work',
+                content,
+                md,
+                title=content.get('title') or f"Related Work - {entry['name']}",
+                model=used_model,
+                input_summary={'focus': focus, 'paper_count': len(roster_use)},
+                db_path=lib.db_path,
+            )
+            return {
+                'ok': True,
+                'artifact': saved['artifact'],
+                'latex': latex,
+                'versions': saved['versions'],
+                'version_count': saved['version_count'],
+                'model': used_model,
+                'side': used_side,
+                'stripped_citations': content.get('stripped_citations') or [],
+            }
+
+        payload = _task_queue.track_job(
+            'project',
+            f"Related Work · {entry['name']}",
+            _run,
+            meta={'collection_key': collection_key, 'artifact_type': 'related_work'},
+            result_summary=lambda p: f"Related Work v{(p.get('artifact') or {}).get('version', 1)}",
+        )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nPROJECT RELATED WORK ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, message=f'Related Work failed: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.post('/projects/<collection_key>/citation-check')
+def project_citation_check_api(collection_key):
+    """Cross-check a project manuscript against project references for missing/unsupported/conflicting claims."""
+    data = request.get_json(silent=True) or {}
+    req_ms_key = str(data.get('manuscript_key') or '').strip()
+    try:
+        settings = read_settings()
+        lib = _lib()
+        cache = _read_dashboard_cache()
+        entry, roster = collect_project_roster(lib, collection_key, cache=cache, settings=settings, db_path=lib.db_path)
+        ms_candidates = [p for p in roster if p['role'] == 'my_manuscript']
+        manuscript = None
+        if req_ms_key:
+            manuscript = next((p for p in roster if p['key'] == req_ms_key), None)
+            if not manuscript:
+                return jsonify(ok=False, message='Selected manuscript is not in this project.'), 400
+        elif len(ms_candidates) >= 1:
+            manuscript = ms_candidates[0]
+        else:
+            return jsonify(ok=False, message='Assign a paper the "My Manuscript" role or select a manuscript first.'), 400
+
+        refs = [p for p in roster if p['key'] != manuscript['key']]
+        if not refs:
+            return jsonify(ok=False, message='Add at least one reference paper to this project before running Citation Check.'), 400
+
+        brief = get_project_brief(collection_key, db_path=lib.db_path)
+        _router, _eff_side, budget = _project_ctx_budget()
+        lang = settings.get('output_language', 'english')
+
+        def _run(_progress):
+            extracted = extract_manuscript_text(lib, manuscript['key'], max_chars=budget['manuscript_chars'])
+            prompt = build_citation_check_prompt(entry['name'], brief, manuscript, extracted['text'], refs, language=lang, budget=budget)
+            raw_out, used_side, used_model = _project_llm_json(prompt, 'project_citation_check', collection_key)
+            content = parse_and_validate_citation_check(raw_out, roster, manuscript['key'])
+            md = citation_check_to_markdown(content, roster, manuscript)
+            saved = save_project_artifact(
+                collection_key,
+                'citation_check',
+                content,
+                md,
+                title=f"Citation Check - {manuscript.get('title') or entry['name']}",
+                manuscript_key=manuscript['key'],
+                model=used_model,
+                input_summary={
+                    'manuscript_key': manuscript['key'],
+                    'text_source': extracted['source_kind'],
+                    'truncated': extracted['truncated'],
+                    'ref_count': len(refs),
+                },
+                db_path=lib.db_path,
+            )
+            return {
+                'ok': True,
+                'artifact': saved['artifact'],
+                'versions': saved['versions'],
+                'version_count': saved['version_count'],
+                'model': used_model,
+                'side': used_side,
+                'text_source': extracted['source_kind'],
+            }
+
+        payload = _task_queue.track_job(
+            'project',
+            f"Citation Check · {entry['name']}",
+            _run,
+            meta={'collection_key': collection_key, 'artifact_type': 'citation_check'},
+            result_summary=lambda p: f"Citation Check v{(p.get('artifact') or {}).get('version', 1)}",
+        )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nPROJECT CITATION CHECK ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, message=f'Citation Check failed: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.post('/projects/<collection_key>/peer-review')
+def project_peer_review_api(collection_key):
+    """Run a domain-aware mock peer review against project baselines and optional prior review."""
+    data = request.get_json(silent=True) or {}
+    req_ms_key = str(data.get('manuscript_key') or '').strip()
+    mode = str(data.get('mode') or 'constructive').strip().lower()
+    if mode not in VALID_REVIEW_MODES:
+        mode = 'constructive'
+    compare_prior = bool(data.get('compare_prior', False))
+    try:
+        settings = read_settings()
+        lib = _lib()
+        cache = _read_dashboard_cache()
+        entry, roster = collect_project_roster(lib, collection_key, cache=cache, settings=settings, db_path=lib.db_path)
+        ms_candidates = [p for p in roster if p['role'] == 'my_manuscript']
+        manuscript = None
+        if req_ms_key:
+            manuscript = next((p for p in roster if p['key'] == req_ms_key), None)
+            if not manuscript:
+                return jsonify(ok=False, message='Selected manuscript is not in this project.'), 400
+        elif len(ms_candidates) >= 1:
+            manuscript = ms_candidates[0]
+        else:
+            return jsonify(ok=False, message='Assign a paper the "My Manuscript" role or select a manuscript first.'), 400
+
+        refs = [p for p in roster if p['key'] != manuscript['key']]
+        prior_review = None
+        if compare_prior:
+            prev = get_project_artifact(collection_key, 'peer_review', db_path=lib.db_path)
+            if prev.get('found') and isinstance((prev.get('artifact') or {}).get('content'), dict):
+                prior_review = prev['artifact']['content']
+
+        brief = get_project_brief(collection_key, db_path=lib.db_path)
+        _router, _eff_side, budget = _project_ctx_budget()
+        lang = settings.get('output_language', 'english')
+
+        def _run(_progress):
+            extracted = extract_manuscript_text(lib, manuscript['key'], max_chars=budget['manuscript_chars'])
+            prompt = build_peer_review_prompt(
+                entry['name'],
+                brief,
+                manuscript,
+                extracted['text'],
+                refs,
+                mode=mode,
+                prior_review=prior_review,
+                language=lang,
+                budget=budget,
+            )
+            raw_out, used_side, used_model = _project_llm_json(prompt, 'project_peer_review', collection_key)
+            content = parse_and_validate_peer_review(raw_out, roster, mode=mode, has_prior=(prior_review is not None))
+            md = peer_review_to_markdown(content, roster, manuscript)
+            saved = save_project_artifact(
+                collection_key,
+                'peer_review',
+                content,
+                md,
+                title=f"Mock Peer Review - {manuscript.get('title') or entry['name']}",
+                manuscript_key=manuscript['key'],
+                model=used_model,
+                input_summary={
+                    'manuscript_key': manuscript['key'],
+                    'mode': mode,
+                    'compare_prior': bool(prior_review is not None),
+                    'text_source': extracted['source_kind'],
+                    'truncated': extracted['truncated'],
+                },
+                db_path=lib.db_path,
+            )
+            return {
+                'ok': True,
+                'artifact': saved['artifact'],
+                'versions': saved['versions'],
+                'version_count': saved['version_count'],
+                'model': used_model,
+                'side': used_side,
+                'text_source': extracted['source_kind'],
+            }
+
+        payload = _task_queue.track_job(
+            'project',
+            f"Mock Peer Review · {entry['name']}",
+            _run,
+            meta={'collection_key': collection_key, 'artifact_type': 'peer_review'},
+            result_summary=lambda p: f"Mock Peer Review v{(p.get('artifact') or {}).get('version', 1)}",
+        )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        try:
+            with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
+                f.write('\nPROJECT PEER REVIEW ERROR\n' + traceback.format_exc() + '\n')
+        except Exception:
+            pass
+        return jsonify(ok=False, message=f'Mock Peer Review failed: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.get('/projects/<collection_key>/artifacts/<artifact_type>')
+def project_artifact_get_api(collection_key, artifact_type):
+    """Fetch latest or specific version of a project artifact scoped to (collection_key, artifact_type)."""
+    at = str(artifact_type or '').strip().lower()
+    if at not in PROJECT_ARTIFACT_TYPES:
+        return jsonify(ok=False, message=f"Unsupported artifact_type: {at}"), 400
+    raw_ver = request.args.get('version')
+    version = None
+    if raw_ver is not None and str(raw_ver).strip() != '':
+        try:
+            version = int(raw_ver)
+        except ValueError:
+            return jsonify(ok=False, message='version must be an integer'), 400
+    try:
+        settings = read_settings()
+        lib = _lib()
+        ok, _entry = is_project_collection(lib, collection_key, settings)
+        if not ok:
+            return jsonify(ok=False, message='Selected folder must be a project subfolder under 04_Projects.'), 400
+        res = get_project_artifact(collection_key, at, version=version, db_path=lib.db_path)
+        latex = ''
+        if at == 'related_work' and res.get('found') and res.get('artifact'):
+            try:
+                _e, roster = collect_project_roster(lib, collection_key, cache=_read_dashboard_cache(), settings=settings, db_path=lib.db_path)
+                latex = related_work_to_latex(res['artifact'].get('content') or {}, roster)
+            except Exception:
+                latex = ''
+        return jsonify(ok=True, latex=latex, **res)
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not load artifact: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
+@app.delete('/projects/<collection_key>/artifacts/<artifact_type>/<int:version>')
+def project_artifact_delete_api(collection_key, artifact_type, version):
+    """Delete a single artifact version and fall back cleanly to the latest remaining version."""
+    at = str(artifact_type or '').strip().lower()
+    if at not in PROJECT_ARTIFACT_TYPES:
+        return jsonify(ok=False, message=f"Unsupported artifact_type: {at}"), 400
+    try:
+        settings = read_settings()
+        lib = _lib()
+        ok, _entry = is_project_collection(lib, collection_key, settings)
+        if not ok:
+            return jsonify(ok=False, message='Selected folder must be a project subfolder under 04_Projects.'), 400
+        del_res = delete_project_artifact_version(collection_key, at, version, db_path=lib.db_path)
+        if not del_res.get('deleted'):
+            return jsonify(ok=False, message=f'Version v{version} not found'), 404
+        latest = get_project_artifact(collection_key, at, db_path=lib.db_path)
+        latex = ''
+        if at == 'related_work' and latest.get('found') and latest.get('artifact'):
+            try:
+                _e, roster = collect_project_roster(lib, collection_key, cache=_read_dashboard_cache(), settings=settings, db_path=lib.db_path)
+                latex = related_work_to_latex(latest['artifact'].get('content') or {}, roster)
+            except Exception:
+                latex = ''
+        return jsonify(
+            ok=True,
+            deleted=True,
+            remaining_count=del_res['remaining_count'],
+            latest_version=del_res['latest_version'],
+            artifact=latest.get('artifact'),
+            latex=latex,
+            versions=latest.get('versions') or [],
+            message=f'Deleted v{version}',
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    except Exception as exc:
+        return jsonify(ok=False, message=f'Could not delete version: {exc}', error=f'{type(exc).__name__}: {exc}'), 500
+
+
 @app.get('/')
 def home():
     from flask import redirect
@@ -5050,16 +5494,26 @@ def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
         STATIC_DIR / 'app.css', STATIC_DIR / 'js' / 'core.js', STATIC_DIR / 'js' / 'roadmap.js',
+        STATIC_DIR / 'js' / 'projects.js',
         STATIC_DIR / 'vendor' / 'katex' / 'katex.min.js', STATIC_DIR / 'vendor' / 'katex' / 'katex.min.css',
         BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py',
         BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'bib_io.py',
         BASE_DIR / 'core' / 'local_llm.py', BASE_DIR / 'core' / 'roadmap_service.py',
-        BASE_DIR / 'core' / 'task_queue.py',
+        BASE_DIR / 'core' / 'project_service.py', BASE_DIR / 'core' / 'task_queue.py',
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/comparison/<cid>','/library/comparison/<cid>/version/<int:version>','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/version/<int:version>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/knowledge/sessions','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
+    required_routes={
+        '/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models',
+        '/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add',
+        '/library/comparison/<cid>','/library/comparison/<cid>/version/<int:version>',
+        '/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/version/<int:version>','/library/roadmap/<rid>/milestones',
+        '/projects','/projects/<collection_key>','/projects/<collection_key>/brief','/projects/<collection_key>/role',
+        '/projects/<collection_key>/related-work','/projects/<collection_key>/citation-check','/projects/<collection_key>/peer-review',
+        '/projects/<collection_key>/artifacts/<artifact_type>','/projects/<collection_key>/artifacts/<artifact_type>/<int:version>',
+        '/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/knowledge/sessions','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel',
+    }
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

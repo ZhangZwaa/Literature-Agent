@@ -92,17 +92,25 @@ async function commitLibNewFolder(parentKey){
     showToast(r.message||('Created subfolder: '+name),'ok');
   }catch(e){showToast('Could not create subfolder: '+e.message,'err');renderLibrary()}
 }
-function libraryFolder(n,depth=0,forceOpen=false){
+function libraryFolder(n,depth=0,forceOpen=false,inProjects=false){
   let open=forceOpen||libOpen.has(n.key);
   let has=(n.children||[]).length||(n.items||[]).length;
+  let isProjRoot=depth===0&&(n.role==='projects'||/^04(?:[_\-\s]|$)/.test(String(n.name||'')));
+  let underProjects=inProjects||isProjRoot;
+  let wbBtn='';
+  if(depth>=1&&inProjects){
+    wbBtn=`<button type="button" class="secondary smallbtn treeWorkbenchBtn" title="Open Project Workbench" onclick="event.stopPropagation();openProjectWorkbench('${n.key}')">Workbench</button>`;
+  }else if(isProjRoot&&!(n.children||[]).length){
+    wbBtn=`<button type="button" class="secondary smallbtn treeWorkbenchBtn" title="Open Project Workbench" onclick="event.stopPropagation();openProjectWorkbench('')">Workbench</button>`;
+  }
   let plusBtn=n.key==='__unfiled__'?'':`<button type="button" class="plus" title="New subfolder" onclick="startLibNewFolder('${n.key}',event)">+</button>`;
   let inline=libNewFolderParent===n.key?`<div class="newfolder libnewfolder">📁 <input id="libNewFolderInput" placeholder="Subfolder name" onkeydown="libNewFolderKey(event,'${n.key}')" onblur="cancelLibNewFolderLater()"><button type="button" class="smallbtn" onmousedown="event.preventDefault()" onclick="commitLibNewFolder('${n.key}')">Create</button><button type="button" class="secondary smallbtn" onmousedown="event.preventDefault()" onclick="cancelLibNewFolder()">Cancel</button></div>`:'';
   let kids='';
   if(open){
     kids+=(n.items||[]).map(p=>`<div class="paperline ${selectedKey===p.key?'selected':''}"><input class="librarySelect" type="checkbox" ${librarySelected.has(p.key)?'checked':''} onclick="event.stopPropagation()" onchange="toggleLibrarySelected('${p.key}',this.checked)"><span class="paperTitle" onclick="selectItem('${p.key}',this)">📄 ${esc(p.title)}</span><span class="${p.summarized?'ok':(p.has_pdf?'warn':'err')}">●</span></div>`).join('');
-    kids+=(n.children||[]).map(c=>libraryFolder(c,depth+1,forceOpen)).join('');
+    kids+=(n.children||[]).map(c=>libraryFolder(c,depth+1,forceOpen,underProjects)).join('');
   }
-  return `<div><div class="folderline"><span class="twisty" onclick="toggleLib('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="folder" onclick="toggleLib('${n.key}')">📁 ${esc(n.name)}</span>${plusBtn}</div>${inline}${open?`<div class="children">${kids}</div>`:''}</div>`;
+  return `<div><div class="folderline"><span class="twisty" onclick="toggleLib('${n.key}')">${has?(open?'⌄':'›'):''}</span><span class="folder" onclick="toggleLib('${n.key}')">📁 ${esc(n.name)}</span>${wbBtn}${plusBtn}</div>${inline}${open?`<div class="children">${kids}</div>`:''}</div>`;
 }
 function toggleLib(k){libOpen.has(k)?libOpen.delete(k):libOpen.add(k);renderLibrary()}
 function renderLibrary(){
@@ -385,12 +393,22 @@ function toggleUploadManuscriptMode(){
   }
   if(overrideRow)overrideRow.style.display=ms?'grid':'none';
 }
-function openAddPaperModal(){
+function openAddPaperModal(opts=null){
   _populateAddFolderSelect();
   let m=document.getElementById('addPaperMsg');if(m)m.textContent='';
   let msEl=document.getElementById('addPdfManuscript');if(msEl)msEl.checked=false;
   let ovEl=document.getElementById('addPdfTitleOverride');if(ovEl)ovEl.value='';
   let onEl=document.getElementById('addPdfOnline');if(onEl){delete onEl.dataset.prevChecked;onEl.disabled=false;onEl.checked=true}
+  if(opts&&typeof opts==='object'){
+    window._postUploadProjectKey=String(opts.projectKey||'');
+    if(opts.folderKey){
+      let fsel=document.getElementById('addPaperFolder');
+      if(fsel&&[...fsel.options].some(o=>o.value===opts.folderKey))fsel.value=opts.folderKey;
+    }
+    if(opts.manuscript&&msEl)msEl.checked=true;
+  }else{
+    window._postUploadProjectKey='';
+  }
   toggleUploadManuscriptMode();
   setAddPaperTab('pdf');
   openModal('addPaperModal');
@@ -436,6 +454,9 @@ async function submitUploadPdfs(){
     let onEl=document.getElementById('addPdfOnline');if(onEl){delete onEl.dataset.prevChecked;onEl.disabled=false;onEl.checked=true}
     toggleUploadManuscriptMode();
     await refreshCounts();await refreshTrees();await refreshNeedsAttention();
+    let postProjKey=window._postUploadProjectKey||'';
+    window._postUploadProjectKey='';
+    if(postProjKey&&typeof refreshActiveProjectWorkbench==='function'){await refreshActiveProjectWorkbench(postProjKey)}
     showToast(summaryText,warn?'warn':(note?'info':'ok'));
     if((x.results||[]).length===1&&x.results[0].item_key){closeModal('addPaperModal');await selectItem(x.results[0].item_key)}
   }catch(e){if(m)m.textContent='Error: '+e.message;showToast('PDF upload failed: '+e.message,'err')}

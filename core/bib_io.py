@@ -588,6 +588,17 @@ def _make_citekey(item, used):
     return key
 
 
+def assign_bibtex_keys(items):
+    """Assign deterministic BibTeX citation keys matching export_bibtex() order."""
+    used = set()
+    out = {}
+    for idx, item in enumerate(_items_list(items)):
+        ck = _make_citekey(item, used)
+        ik = str(item.get("key") or item.get("item_key") or f"idx_{idx}")
+        out[ik] = ck
+    return out
+
+
 def _items_list(items):
     if isinstance(items, dict):
         return [items]
@@ -605,9 +616,10 @@ def _extract_tags(item):
 
 def export_bibtex(items):
     """Export one item or a list of items as BibTeX."""
-    used = set()
+    rows = _items_list(items)
+    key_map = assign_bibtex_keys(rows)
     blocks = []
-    for item in _items_list(items):
+    for idx, item in enumerate(rows):
         item_type = str(item.get("item_type") or "journalArticle")
         doc_type = str(item.get("doc_type") or "published").strip().lower()
         if doc_type == "manuscript":
@@ -616,7 +628,7 @@ def export_bibtex(items):
             bib_type = "misc"
         else:
             bib_type = _ITEM_TO_BIB_TYPE.get(item_type, "article")
-        key = _make_citekey(item, used)
+        key = key_map[str(item.get("key") or item.get("item_key") or f"idx_{idx}")]
         authors = normalize_authors(item.get("authors") or item.get("creators") or [])
         year = extract_year(item.get("year") or item.get("published") or "")
         journal = _bib_escape(item.get("journal") or "")

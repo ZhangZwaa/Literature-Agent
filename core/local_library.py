@@ -35,7 +35,7 @@ DEFAULT_COLLECTIONS = [
 UNFILED_KEY = "__unfiled__"
 AI_TAG = "ai-summarized"
 VALID_DOC_TYPES = ("published", "manuscript", "local_doc")
-_USER_AGENT = "Literature-Agent/2.4.3 (local-first research tool)"
+_USER_AGENT = "Literature-Agent/2.5.0 (local-first research tool)"
 
 
 def normalize_doc_type(value, default="published"):
@@ -1176,6 +1176,9 @@ class LocalLibrary:
                 ).fetchall()
             ]
             c.execute(f"DELETE FROM item_collections WHERE collection_key IN ({placeholders})", to_delete)
+            c.execute(f"DELETE FROM project_paper_roles WHERE collection_key IN ({placeholders})", to_delete)
+            c.execute(f"DELETE FROM project_artifacts WHERE collection_key IN ({placeholders})", to_delete)
+            c.execute(f"DELETE FROM project_briefs WHERE collection_key IN ({placeholders})", to_delete)
             # Delete deepest children first to keep parent_key clean.
             for dk in reversed(to_delete):
                 c.execute("DELETE FROM collections WHERE collection_key=?", (dk,))
@@ -1526,6 +1529,8 @@ class LocalLibrary:
             if delete_files:
                 for r in c.execute("SELECT file_path FROM attachments WHERE item_key=?", (ik,)).fetchall():
                     files_to_remove.append(self._resolve_attachment_path(r["file_path"]))
+            c.execute("DELETE FROM project_paper_roles WHERE item_key=?", (ik,))
+            c.execute("UPDATE project_artifacts SET manuscript_key='' WHERE manuscript_key=?", (ik,))
             c.execute("DELETE FROM items WHERE item_key=?", (ik,))
             c.execute("DELETE FROM papers WHERE item_key=?", (ik,))
             c.execute("DELETE FROM kv WHERE key=?", (f"embedding_hash:{ik}",))

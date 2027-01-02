@@ -1841,12 +1841,14 @@ def run():
             assert "skipped_reason='manuscript'" in as_txt
             assert "skipped_local=skipped_local" in as_txt
             assert "source_origin = 'manuscript_upload'" in as_txt
-            assert 'SERVER_VERSION = "2.4.3"' in as_txt and 'SERVICE_VERSION = "2.4.3"' in as_txt and 'APP_VERSION = "2.4.3"' in as_txt
-            assert "2.4.3-local" in (ROOT / "core" / "embeddings.py").read_text(encoding="utf-8")
-            assert "Literature-Agent/2.4.3" in (ROOT / "core" / "pdf_resolver.py").read_text(encoding="utf-8")
-            assert "Literature-Agent/2.4.3" in (ROOT / "sources" / "semantic_scholar.py").read_text(encoding="utf-8")
-            assert "v2.4.3" in dash_txt and "?v=2.4.3" in dash_txt and "?v=2.4.2" not in dash_txt
-            assert "v2.4.3" in (ROOT / "web" / "templates" / "settings.html").read_text(encoding="utf-8")
+            assert re.search(r'SERVER_VERSION = "\d+\.\d+\.\d+"', as_txt)
+            assert re.search(r'SERVICE_VERSION = "\d+\.\d+\.\d+"', as_txt)
+            assert re.search(r'APP_VERSION = "\d+\.\d+\.\d+"', as_txt)
+            assert re.search(r'\d+\.\d+\.\d+-local', (ROOT / "core" / "embeddings.py").read_text(encoding="utf-8"))
+            assert re.search(r'Literature-Agent/\d+\.\d+\.\d+', (ROOT / "core" / "pdf_resolver.py").read_text(encoding="utf-8"))
+            assert re.search(r'Literature-Agent/\d+\.\d+\.\d+', (ROOT / "sources" / "semantic_scholar.py").read_text(encoding="utf-8"))
+            assert re.search(r'v\d+\.\d+\.\d+', dash_txt) and re.search(r'\?v=\d+\.\d+\.\d+', dash_txt) and "?v=2.4.2" not in dash_txt
+            assert re.search(r'v\d+\.\d+\.\d+', (ROOT / "web" / "templates" / "settings.html").read_text(encoding="utf-8"))
             assert 'id="addPdfManuscript"' in dash_txt and 'id="editDocType"' in dash_txt
 
             # 46. v2.4.3 Inline code rendering with KaTeX, Cortex_5, XSS escaping, bold/link nesting, and URL protection.
@@ -1878,6 +1880,267 @@ def run():
             )
             nc_res = subprocess.run(["node", "-e", node_code_script], capture_output=True, text=True)
             assert nc_res.returncode == 0, f"node inline code test failed: {nc_res.stderr}"
+
+            # 47. v2.5.0 (PR 5A) Project Workbench schema, multi-project roles, brief CRUD, versioning, and cascades.
+            from core.project_service import (
+                is_project_collection,
+                list_projects,
+                collect_project_roster,
+                get_project_brief,
+                save_project_brief,
+                set_project_paper_role,
+                save_project_artifact,
+                get_project_artifact,
+                delete_project_artifact_version,
+                compute_prompt_budget,
+                extract_manuscript_text,
+                build_related_work_prompt,
+                parse_and_validate_related_work,
+                related_work_to_markdown,
+                related_work_to_latex,
+                build_citation_check_prompt,
+                parse_and_validate_citation_check,
+                citation_check_to_markdown,
+                build_peer_review_prompt,
+                parse_and_validate_peer_review,
+                peer_review_to_markdown,
+            )
+            from core.bib_io import assign_bibtex_keys
+
+            with conn(db_path) as fk_con:
+                assert fk_con.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+            proj_root_key = lib.get_role_map()["projects"]
+            ok_root, _ = is_project_collection(lib, proj_root_key)
+            assert ok_root is False, "Bare 04_Projects root must not be a project workbench folder"
+            proj_a = lib.create_collection("Proj_Alpha", parent_key=proj_root_key)
+            proj_b = lib.create_collection("Proj_Beta", parent_key=proj_root_key)
+            pa_key = proj_a["key"]
+            pb_key = proj_b["key"]
+            ok_a, _ = is_project_collection(lib, pa_key)
+            assert ok_a is True
+
+            shared_ref1, _ = lib.add_item(
+                {"title": "Deep Learning Survey", "authors": ["Jane Smith"], "year": "2024", "doi": "10.1000/p5a-1", "abstract": "Broad survey of neural methods."},
+                collection_keys=[pa_key, pb_key],
+                deduplicate=False,
+            )
+            shared_ref2, _ = lib.add_item(
+                {"title": "Deep Networks Revisited", "authors": ["Jane Smith"], "year": "2024", "doi": "10.1000/p5a-2", "abstract": "Follow-up analysis with ablations."},
+                collection_keys=[pa_key],
+                deduplicate=False,
+            )
+            ms_proj, _ = lib.add_item(
+                {"title": "Our Unpublished Spatial Draft", "authors": ["Alex Author"], "doc_type": "manuscript", "abstract": "Draft proposing a fast spatial graph model."},
+                collection_keys=[pa_key],
+                source_origin="manuscript_upload",
+                deduplicate=False,
+            )
+            temp_ref, _ = lib.add_item(
+                {"title": "Temporary Baseline Paper", "authors": ["Bob Lee"], "year": "2023"},
+                collection_keys=[pa_key],
+                deduplicate=False,
+            )
+            # Same paper holds different roles in Project A vs Project B.
+            set_project_paper_role(pa_key, shared_ref1["key"], "baseline", note="Main comparator", db_path=db_path)
+            set_project_paper_role(pb_key, shared_ref1["key"], "core_citation", db_path=db_path)
+            set_project_paper_role(pa_key, temp_ref["key"], "baseline", db_path=db_path)
+
+            brief_a = save_project_brief(
+                pa_key,
+                {
+                    "research_question": "How can spatial graph models scale cleanly?",
+                    "core_hypothesis": "Sparse message passing reduces memory while preserving accuracy.",
+                    "target_venue": "NeurIPS 2027",
+                    "deadline": "2027-05-15",
+                    "notes": "Focus on ablation clarity.",
+                },
+                db_path=db_path,
+            )
+            assert brief_a["target_venue"] == "NeurIPS 2027"
+            assert get_project_brief(pa_key, db_path=db_path)["core_hypothesis"].startswith("Sparse")
+
+            proj_list = list_projects(lib, db_path=db_path)
+            pa_summary = next(p for p in proj_list if p["key"] == pa_key)
+            assert pa_summary["paper_count"] == 4 and pa_summary["manuscript_count"] == 1 and pa_summary["has_brief"] is True
+
+            _pa_entry, roster_a = collect_project_roster(lib, pa_key, db_path=db_path)
+            _pb_entry, roster_b = collect_project_roster(lib, pb_key, db_path=db_path)
+            by_k_a = {r["key"]: r for r in roster_a}
+            by_k_b = {r["key"]: r for r in roster_b}
+            assert by_k_a[shared_ref1["key"]]["role"] == "baseline"
+            assert by_k_b[shared_ref1["key"]]["role"] == "core_citation"
+            assert by_k_a[ms_proj["key"]]["role"] == "my_manuscript" and by_k_a[ms_proj["key"]]["role_explicit"] is False
+            assert by_k_a[shared_ref2["key"]]["role"] == "background"
+
+            # Versioned artifact CRUD + strict scope delete fallback.
+            sv1 = save_project_artifact(pa_key, "related_work", {"title": "RW v1"}, "# RW v1", title="RW v1", db_path=db_path)
+            sv2 = save_project_artifact(pa_key, "related_work", {"title": "RW v2"}, "# RW v2", title="RW v2", db_path=db_path)
+            assert sv1["artifact"]["version"] == 1 and sv2["artifact"]["version"] == 2
+            save_project_artifact(pb_key, "related_work", {"title": "Beta v1"}, "# Beta v1", title="Beta v1", db_path=db_path)
+            del_v2 = delete_project_artifact_version(pa_key, "related_work", 2, db_path=db_path)
+            assert del_v2["deleted"] is True and del_v2["latest_version"] == 1 and del_v2["remaining_count"] == 1
+            assert get_project_artifact(pa_key, "related_work", db_path=db_path)["artifact"]["title"] == "RW v1"
+            assert get_project_artifact(pb_key, "related_work", db_path=db_path)["version_count"] == 1
+            del_v1 = delete_project_artifact_version(pa_key, "related_work", 1, db_path=db_path)
+            assert del_v1["remaining_count"] == 0 and del_v1["latest_version"] is None
+
+            # Defensive cleanup on delete_item().
+            assert lib.delete_item(temp_ref["key"])
+            with conn(db_path) as c_chk:
+                assert c_chk.execute("SELECT COUNT(*) FROM project_paper_roles WHERE item_key=?", (temp_ref["key"],)).fetchone()[0] == 0
+
+            # 48. v2.5.0 (PR 5A) BibTeX key parity + Related Work hallucinated-citation stripping + .md/.tex export.
+            raw_for_bib = [
+                {"key": shared_ref1["key"], "title": shared_ref1["title"], "authors": shared_ref1["authors"], "year": "2024"},
+                {"key": shared_ref2["key"], "title": shared_ref2["title"], "authors": shared_ref2["authors"], "year": "2024"},
+            ]
+            raw_for_bib.sort(key=lambda r: (str(r.get("year") or ""), str(r.get("title") or "").lower()))
+            kmap = assign_bibtex_keys(raw_for_bib)
+            bib_txt = bib_export_bibtex(raw_for_bib)
+            assert kmap[shared_ref1["key"]] == "Smith2024deep" and kmap[shared_ref2["key"]] == "Smith2024deep2", kmap
+            assert "@article{Smith2024deep," in bib_txt and "@article{Smith2024deep2," in bib_txt
+
+            _pa_entry, roster_a = collect_project_roster(lib, pa_key, db_path=db_path)
+            ref1_key = next(r["bibtex_key"] for r in roster_a if r["key"] == shared_ref1["key"])
+            ref2_key = next(r["bibtex_key"] for r in roster_a if r["key"] == shared_ref2["key"])
+            rw_prompt = build_related_work_prompt("Proj_Alpha", brief_a, roster_a, focus="efficiency")
+            assert ref1_key in rw_prompt and "efficiency" in rw_prompt
+            mock_rw = json.dumps({
+                "title": "Related Work",
+                "overview": f"Prior work improves scaling by 20% on set_A & set_B #1 \\cite{{{ref1_key}, hallucinated2099}}.",
+                "themes": [{
+                    "heading": "Graph Scaling",
+                    "summary": "Methods reduce memory.",
+                    "narrative": f"Both \\cite{{{ref1_key}}} and \\cite{{{ref2_key}, fakekey99}} study efficiency.",
+                    "cited_keys": [ref1_key, "fakekey99"],
+                    "contrast_with_project": "Our draft adopts sparse passing.",
+                }],
+                "positioning_paragraph": f"Unlike \\cite{{{ref1_key}}}, we target sparse graphs.",
+            })
+            rw_parsed = parse_and_validate_related_work(mock_rw, roster_a)
+            assert set(rw_parsed["used_keys"]) == {ref1_key, ref2_key}
+            assert "hallucinated2099" in rw_parsed["stripped_citations"] and "fakekey99" in rw_parsed["stripped_citations"]
+            assert "hallucinated2099" not in json.dumps(rw_parsed["themes"])
+            rw_md = related_work_to_markdown(rw_parsed, roster_a)
+            rw_tex = related_work_to_latex(rw_parsed, roster_a)
+            assert f"[{ref1_key}]" in rw_md and "hallucinated2099" not in rw_md
+            assert f"\\cite{{{ref1_key}}}" in rw_tex and "20\\%" in rw_tex and "set\\_A" in rw_tex and "\\&" in rw_tex and "\\#1" in rw_tex
+            assert "hallucinated2099" not in rw_tex
+
+            # 49. v2.5.0 (PR 5A) Citation Check, Mock Peer Review (strict + compare_prior), and context budgeting.
+            ms_rec = next(r for r in roster_a if r["key"] == ms_proj["key"])
+            refs_only = [r for r in roster_a if r["key"] != ms_proj["key"]]
+            b_local = compute_prompt_budget("local", 8192)
+            b_online = compute_prompt_budget("online")
+            assert b_local["total_chars"] < b_online["total_chars"] and b_local["manuscript_chars"] > 2000
+            long_ms = ("Intro section. " * 200) + ("MIDDLE_MARKER " * 80) + ("Conclusion section. " * 120)
+            ext_ms = extract_manuscript_text(lib, ms_proj["key"], max_chars=1200, injected_text=long_ms)
+            assert ext_ms["truncated"] is True and "middle section omitted" in ext_ms["text"]
+            assert ext_ms["text"].startswith("Intro") and "Conclusion" in ext_ms["text"]
+
+            cc_prompt = build_citation_check_prompt("Proj_Alpha", brief_a, ms_rec, ext_ms["text"], refs_only, budget=b_local)
+            assert ref1_key in cc_prompt
+            mock_cc = json.dumps({
+                "summary": "Found minor gaps.",
+                "unsupported_claims": [{"claim_excerpt": "GNNs always OOM.", "issue": "Uncited claim", "suggested_keys": [ref1_key, "bogus99"], "recommendation": "Cite survey."}],
+                "missing_project_citations": [
+                    {"bibtex_key": ref2_key, "role": "Background", "reason": "Relevant ablations.", "where_to_cite": "Section 2"},
+                    {"bibtex_key": "external2025ghost", "role": "Other", "reason": "Should be dropped", "where_to_cite": "Intro"},
+                ],
+                "potential_discrepancies": [
+                    {"manuscript_claim": "Claims 99% speedup.", "project_key": ref1_key, "source_evidence": "Survey notes 2x-4x.", "severity": "high", "explanation": "Verify baseline."},
+                    {"manuscript_claim": "Ghost conflict", "project_key": "ghost99", "source_evidence": "n/a", "severity": "low", "explanation": "Drop"},
+                ],
+            })
+            cc_parsed = parse_and_validate_citation_check(mock_cc, roster_a, ms_proj["key"])
+            assert cc_parsed["unsupported_claims"][0]["suggested_keys"] == [ref1_key]
+            assert [m["bibtex_key"] for m in cc_parsed["missing_project_citations"]] == [ref2_key]
+            assert len(cc_parsed["potential_discrepancies"]) == 1 and cc_parsed["potential_discrepancies"][0]["severity"] == "high"
+            cc_md = citation_check_to_markdown(cc_parsed, roster_a, ms_rec)
+            assert "external2025ghost" not in cc_md and f"`[{ref2_key}]`" in cc_md
+
+            prior_pr = {
+                "major_weaknesses": {"experiments_baselines": ["Missing ablation against baseline."]},
+                "revision_checklist": [{"priority": "high", "item": "Add scaling ablation"}],
+            }
+            pr_prompt = build_peer_review_prompt("Proj_Alpha", brief_a, ms_rec, ext_ms["text"], refs_only, mode="strict", prior_review=prior_pr, budget=b_local)
+            assert "Strict Top-Venue" in pr_prompt and "PRIOR REVIEW CONCERNS" in pr_prompt
+            mock_pr = json.dumps({
+                "summary": "Promising draft.",
+                "strengths": ["Clear hypothesis"],
+                "major_weaknesses": {
+                    "novelty_positioning": ["Clarify delta vs \\cite{" + ref1_key + ", fake_pr}."],
+                    "methodology_rigor": [],
+                    "experiments_baselines": ["Add runtime table."],
+                    "limitations_reproducibility": ["Specify seeds."],
+                },
+                "minor_issues": ["Typo in Section 3."],
+                "revision_checklist": [{"priority": "high", "item": "Run runtime benchmark", "target_section": "Sec 4"}],
+                "readiness_verdict": {"rating": "Borderline / Revise", "rationale": "Strong idea pending ablations."},
+                "prior_review_comparison": {"summary": "Partial progress.", "addressed": ["Added scaling ablation"], "still_open": ["Runtime table"]},
+            })
+            pr_parsed = parse_and_validate_peer_review(mock_pr, roster_a, mode="strict", has_prior=True)
+            assert pr_parsed["mode"] == "strict" and pr_parsed["prior_review_comparison"]["addressed"] == ["Added scaling ablation"]
+            assert "fake_pr" in pr_parsed["stripped_citations"]
+            pr_md = peer_review_to_markdown(pr_parsed, roster_a, ms_rec)
+            assert "Comparison Against Prior Review" in pr_md and "fake_pr" not in pr_md
+
+            # Cascade/defensive cleanup on delete_collection().
+            save_project_artifact(pa_key, "peer_review", pr_parsed, pr_md, title="PR v1", manuscript_key=ms_proj["key"], db_path=db_path)
+            lib.delete_collection(pa_key)
+            with conn(db_path) as c_chk:
+                assert c_chk.execute("SELECT COUNT(*) FROM project_briefs WHERE collection_key=?", (pa_key,)).fetchone()[0] == 0
+                assert c_chk.execute("SELECT COUNT(*) FROM project_paper_roles WHERE collection_key=?", (pa_key,)).fetchone()[0] == 0
+                assert c_chk.execute("SELECT COUNT(*) FROM project_artifacts WHERE collection_key=?", (pa_key,)).fetchone()[0] == 0
+                # Project B rows remain untouched.
+                assert c_chk.execute("SELECT COUNT(*) FROM project_paper_roles WHERE collection_key=?", (pb_key,)).fetchone()[0] == 1
+            lib.delete_collection(pb_key)
+            assert lib.delete_item(shared_ref1["key"]) and lib.delete_item(shared_ref2["key"]) and lib.delete_item(ms_proj["key"])
+
+            # 50. v2.5.0 (PR 5A) project_workbench routing, TaskQueueManager track_job, routes, UI, and versions.
+            from core.llm_provider import TASK_ROUTING_SPEC, TASK_ROUTING_DEFAULTS
+            assert len(TASK_ROUTING_SPEC) == 8 and TASK_ROUTING_DEFAULTS.get("project_workbench") == "online"
+            rt_router.save_models(
+                online_data={"model": "gemini-4-hydrogen"},
+                local_data={"enabled": True, "model": "qwen3:8b"},
+                task_routing={"project_workbench": "local"},
+            )
+            assert rt_router.get_task_routing()["project_workbench"] == "local"
+            rt_res = tq242.track_job(
+                "project",
+                "Related Work · TestProj",
+                lambda _p: {"ok": True, "artifact": {"version": 1}},
+                result_summary=lambda p: f"Related Work v{p['artifact']['version']}",
+            )
+            assert rt_res["ok"] is True and tq242.snapshot()["recent"][0]["kind"] == "project"
+            assert tq242.snapshot()["recent"][0]["result"] == "Related Work v1"
+
+            as_txt_250 = (ROOT / "agent_server.py").read_text(encoding="utf-8")
+            dash_txt_250 = (ROOT / "web" / "templates" / "dashboard.html").read_text(encoding="utf-8")
+            set_txt_250 = (ROOT / "web" / "templates" / "settings.html").read_text(encoding="utf-8")
+            proj_js_txt = (ROOT / "web" / "static" / "js" / "projects.js").read_text(encoding="utf-8")
+            for p_route in (
+                "'/projects'",
+                "'/projects/<collection_key>'",
+                "'/projects/<collection_key>/brief'",
+                "'/projects/<collection_key>/role'",
+                "'/projects/<collection_key>/related-work'",
+                "'/projects/<collection_key>/citation-check'",
+                "'/projects/<collection_key>/peer-review'",
+                "'/projects/<collection_key>/artifacts/<artifact_type>'",
+                "'/projects/<collection_key>/artifacts/<artifact_type>/<int:version>'",
+            ):
+                assert p_route in as_txt_250, f"Missing project route: {p_route}"
+            assert 'id="projectWorkbenchPanel"' in dash_txt_250 and "projects.js?v=2.5.0" in dash_txt_250
+            assert "project_workbench" in set_txt_250 and "v2.5.0" in set_txt_250
+            assert "function openProjectWorkbench(" in proj_js_txt and "function deleteCurrentProjectArtifactVersion(" in proj_js_txt
+            assert 'SERVER_VERSION = "2.5.0"' in as_txt_250 and 'SERVICE_VERSION = "2.5.0"' in as_txt_250 and 'APP_VERSION = "2.5.0"' in as_txt_250
+            assert "2.5.0-local" in (ROOT / "core" / "embeddings.py").read_text(encoding="utf-8")
+            assert "Literature-Agent/2.5.0" in (ROOT / "core" / "pdf_resolver.py").read_text(encoding="utf-8")
+            assert "Literature-Agent/2.5.0" in (ROOT / "core" / "local_library.py").read_text(encoding="utf-8")
+            assert "Literature-Agent/2.5.0" in (ROOT / "sources" / "semantic_scholar.py").read_text(encoding="utf-8")
+            assert "v2.5.0" in dash_txt_250 and "?v=2.5.0" in dash_txt_250 and "?v=2.4.3" not in dash_txt_250
 
             # 15. Delete item cleanly.
             assert lib.delete_item(orphan["key"])

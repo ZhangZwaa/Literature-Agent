@@ -117,6 +117,36 @@ def _init_schema(c):
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS project_briefs(
+        collection_key TEXT PRIMARY KEY REFERENCES collections(collection_key) ON DELETE CASCADE,
+        research_question TEXT NOT NULL DEFAULT '',
+        core_hypothesis TEXT NOT NULL DEFAULT '',
+        target_venue TEXT NOT NULL DEFAULT '',
+        deadline TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS project_paper_roles(
+        collection_key TEXT NOT NULL REFERENCES collections(collection_key) ON DELETE CASCADE,
+        item_key TEXT NOT NULL REFERENCES items(item_key) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'background',
+        note TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (collection_key, item_key)
+    );
+    CREATE TABLE IF NOT EXISTS project_artifacts(
+        id TEXT PRIMARY KEY,
+        collection_key TEXT NOT NULL REFERENCES collections(collection_key) ON DELETE CASCADE,
+        artifact_type TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        manuscript_key TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        input_summary_json TEXT NOT NULL DEFAULT '{}',
+        content_json TEXT NOT NULL DEFAULT '{}',
+        markdown TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    );
 
     CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
     CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id);
@@ -125,6 +155,8 @@ def _init_schema(c):
     CREATE INDEX IF NOT EXISTS idx_tags_tag ON item_tags(tag);
     CREATE INDEX IF NOT EXISTS idx_att_item ON attachments(item_key);
     CREATE INDEX IF NOT EXISTS idx_roadmaps_updated ON roadmaps(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_project_roles_item ON project_paper_roles(item_key);
+    CREATE INDEX IF NOT EXISTS idx_project_artifacts_lookup ON project_artifacts(collection_key, artifact_type, version);
     ''')
     cols = {r['name'] for r in c.execute("PRAGMA table_info(items)").fetchall()}
     if 'pmcid' not in cols:
