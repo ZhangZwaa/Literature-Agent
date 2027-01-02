@@ -19,13 +19,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, send_file
 
-SERVER_VERSION = "2.4.0"
+SERVER_VERSION = "2.4.1"
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENT_SCRIPT = BASE_DIR / "literature_agent.py"
 HOST = "127.0.0.1"
 PORT = 8765
-SERVICE_VERSION = "2.4.0"
+SERVICE_VERSION = "2.4.1"
 SETTINGS_FILE = BASE_DIR / "agent_settings.json"
 DEFAULT_CONFIG_FILE = BASE_DIR / "config" / "default.json"
 USER_PROFILE_FILE = BASE_DIR / "user" / "profile.json"
@@ -83,9 +83,11 @@ from core.roadmap_service import (
     get_roadmap,
     delete_roadmap,
     scan_roadmap_milestones,
+    ensure_roadmap_compat,
     roadmap_to_svg,
     roadmap_to_markdown,
 )
+from core.task_queue import TaskQueueManager
 from core.knowledge_service import retrieve as knowledge_retrieve, build_prompt as knowledge_build_prompt
 from core.metadata_enrichment import enrich_metadata
 from core.research_card import research_card_for_item, strip_html, clear_card_cache, parse_filing_recommendations
@@ -111,6 +113,7 @@ from core.pdf_resolver import (
     safe_filename as _safe_filename,
     download_urls as pdf_download_urls,
     attach_local_pdf as pdf_attach_local,
+    cleanup_temp_pdf as pdf_cleanup_temp,
     token_estimate as pdf_token_estimate,
     oa_candidates as pdf_oa_candidates,
     download_candidates as pdf_download_candidates,
@@ -124,7 +127,7 @@ from core.prompt_service import read_all as role_prompts_read, write_all as role
 from core.person_resolver import resolve_person as _resolve_person, fetch_author_works as _fetch_author_works
 from core.metadata_reconciliation import reconcile_records as _reconcile_metadata_records
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 WEB_DIR = BASE_DIR / 'web'
 TEMPLATE_DIR = WEB_DIR / 'templates'
@@ -217,11 +220,39 @@ def _item_to_agent_envelope(item):
     }
 
 
-def run_job(mode, item_key=None, force=False):
+_task_queue = TaskQueueManager(name="literature-agent-queue")
+
+
+def _job_label(mode, item_key=None, force=False):
+    if mode == "scan":
+        return "Scan & analyze new papers"
+    title = ""
+    if item_key:
+        try:
+            item = _lib().get_item(item_key)
+            if item:
+                title = str(item.get("title") or "").strip()
+        except Exception:
+            title = ""
+    prefix = {
+        "abstract_process": "Abstract Card",
+        "resummarize": "Re-analyze",
+        "manual_process": "Analyze",
+        "process": "Analyze",
+    }.get(mode, mode or "Task")
+    if title:
+        short = title if len(title) <= 64 else (title[:61].rstrip() + "...")
+        return f"{prefix}: {short}"
+    return f"{prefix}: {item_key}" if item_key else prefix
+
+
+def run_job(mode, item_key=None, force=False, progress_cb=None):
     set_state(running=True, mode=mode, item_key=item_key,
               started_at=datetime.now().isoformat(timespec="seconds"),
               finished_at=None, last_error=None, last_result=None,
               stage="starting", stage_message="Starting analysis...")
+    if callable(progress_cb):
+        progress_cb("starting", "Starting analysis...")
     try:
         agent = load_agent()
         lib = _lib()
@@ -257,6 +288,8 @@ def run_job(mode, item_key=None, force=False):
 
             def progress(stage, message):
                 set_state(stage=stage, stage_message=message)
+                if callable(progress_cb):
+                    progress_cb(stage, message)
 
             if mode == "abstract_process":
                 data = item.get("data", {})
@@ -287,22 +320,35 @@ def run_job(mode, item_key=None, force=False):
             _schedule_local_index(only_keys=[item_key] if item_key else None)
             result = f"{mode}: {status}"
         set_state(last_result=result, stage="done", stage_message=result)
+        return result
     except Exception as exc:
-        set_state(last_error=f"{type(exc).__name__}: {exc}", stage="error", stage_message=f"{type(exc).__name__}: {exc}")
+        err = f"{type(exc).__name__}: {exc}"
+        set_state(last_error=err, stage="error", stage_message=err)
         try:
             with open(BASE_DIR / "agent.log", "a", encoding="utf-8") as f:
                 f.write("\nSERVER JOB ERROR\n" + traceback.format_exc() + "\n")
         except Exception:
             pass
+        raise
     finally:
         set_state(running=False, finished_at=datetime.now().isoformat(timespec="seconds"))
 
 
+def _enqueue_analysis_job(mode, item_key=None, force=False, label=None):
+    lbl = label or _job_label(mode, item_key=item_key, force=force)
+    dedupe = (str(mode), str(item_key or ""), bool(force))
+    return _task_queue.enqueue(
+        kind=str(mode),
+        label=lbl,
+        fn=lambda progress_cb: run_job(mode, item_key, force, progress_cb=progress_cb),
+        item_key=item_key,
+        force=force,
+        dedupe_key=dedupe,
+    )
+
+
 def start_job(mode, item_key=None, force=False):
-    with _lock:
-        if _state["running"]:
-            return False
-    threading.Thread(target=run_job, args=(mode, item_key, force), daemon=True).start()
+    _enqueue_analysis_job(mode, item_key=item_key, force=force)
     return True
 
 
@@ -1937,8 +1983,8 @@ def _serialize_roadmap_response(rec, version_num=None, cached=True):
         except Exception:
             v_idx = len(versions) - 1
     v = versions[v_idx]
-    result = v.get('result') or {}
     sources = v.get('sources') or []
+    result = ensure_roadmap_compat(v.get('result') or {}, sources)
     milestones = rec.get('milestones') or []
     version_meta = [
         {
@@ -2218,7 +2264,59 @@ def status():
         s = dict(_state)
     router = _llm_router()
     heavy = router.active_heavy_info()
-    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=heavy["model"], provider=heavy["provider"], routing_mode=router.routing_mode(), roots=[], output_language=read_settings()["output_language"], accept_enrichment=_accept_bg_snapshot(), **s)
+    return jsonify(ok=True, service="Literature Agent", version=SERVICE_VERSION, model=heavy["model"], provider=heavy["provider"], routing_mode=router.routing_mode(), roots=[], output_language=read_settings()["output_language"], accept_enrichment=_accept_bg_snapshot(), queue_summary=_task_queue.summary(), **s)
+
+
+@app.get("/jobs/queue")
+def jobs_queue():
+    return jsonify(ok=True, **_task_queue.snapshot())
+
+
+@app.post("/jobs/reorder")
+def jobs_reorder():
+    data = request.get_json(silent=True) or {}
+    ordered_ids = data.get("ordered_ids")
+    job_id = data.get("job_id")
+    direction = data.get("direction")
+    ok, msg = _task_queue.reorder(job_id=job_id, direction=direction, ordered_ids=ordered_ids)
+    status_code = 200 if ok else (409 if "running" in msg.lower() else 400)
+    return jsonify(ok=ok, message=msg, **_task_queue.snapshot()), status_code
+
+
+@app.post("/jobs/cancel")
+def jobs_cancel():
+    data = request.get_json(silent=True) or {}
+    job_id = str(data.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify(ok=False, message="job_id is required", **_task_queue.snapshot()), 400
+    ok, msg = _task_queue.cancel(job_id)
+    status_code = 200 if ok else (409 if "running" in msg.lower() else 404)
+    return jsonify(ok=ok, message=msg, **_task_queue.snapshot()), status_code
+
+
+def _queue_response_payload(enq, started_msg, extra=None):
+    job = enq.get("job") or {}
+    queued = bool(enq.get("queued"))
+    already = bool(enq.get("already_queued"))
+    pos = int(enq.get("position") or 1)
+    if already:
+        msg = f"Already queued (#{pos})" if pos > 1 else "Already running"
+    elif queued:
+        msg = f"Queued (#{pos})"
+    else:
+        msg = started_msg
+    payload = {
+        "ok": True,
+        "message": msg,
+        "job_id": job.get("id", ""),
+        "queued": queued,
+        "already_queued": already,
+        "position": pos,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
 
 @app.get("/library")
 def library():
@@ -2227,9 +2325,8 @@ def library():
 
 @app.post("/scan")
 def scan():
-    if not start_job("scan"):
-        return jsonify(ok=False, message="Agent is already running"), 409
-    return jsonify(ok=True, message="Full library scan started")
+    enq = _enqueue_analysis_job("scan")
+    return jsonify(_queue_response_payload(enq, "Full library scan started"))
 
 @app.post("/process")
 def process():
@@ -2240,9 +2337,8 @@ def process():
         return jsonify(ok=False, message="item_key is required"), 400
     cache=_read_dashboard_cache(); key=_resolve_cached_key(cache,key,prefer_pdf=True)
     mode = "resummarize" if force else "process"
-    if not start_job(mode, key, force):
-        return jsonify(ok=False, message="Agent is already running"), 409
-    return jsonify(ok=True, message=f"{mode} started", item_key=key)
+    enq = _enqueue_analysis_job(mode, key, force)
+    return jsonify(_queue_response_payload(enq, f"{mode} started", {"item_key": key}))
 
 @app.post("/process/manual")
 def process_manual():
@@ -2260,9 +2356,8 @@ def process_manual():
     if not pdf and not str(item.get("pmcid") or "").strip():
         return jsonify(ok=False, message="No local PDF attachment or PMCID is available for this paper."), 409
     mode = 'resummarize' if force else 'manual_process'
-    if not start_job(mode, requested, force):
-        return jsonify(ok=False, message="Another analysis job is already running"), 409
-    return jsonify(ok=True, message="Manual analysis started", item_key=requested, requested_key=requested, force=force)
+    enq = _enqueue_analysis_job(mode, requested, force)
+    return jsonify(_queue_response_payload(enq, "Manual analysis started", {"item_key": requested, "requested_key": requested, "force": force}))
 
 
 @app.post("/process/abstract")
@@ -2275,8 +2370,8 @@ def process_abstract():
     if not row: return jsonify(ok=False,message="Paper is not available in the Library cache. Sync Library and retry."),404
     if len(str(row.get('abstract') or '').strip()) < 80: return jsonify(ok=False,message="No usable abstract is available for this paper."),409
     key=_resolve_cached_key(cache,canonical,prefer_pdf=False)
-    if not start_job('abstract_process',key,False): return jsonify(ok=False,message="Another analysis job is already running"),409
-    return jsonify(ok=True,message="Abstract analysis started",item_key=key)
+    enq = _enqueue_analysis_job('abstract_process', key, False)
+    return jsonify(_queue_response_payload(enq, "Abstract analysis started", {"item_key": key}))
 
 @app.get("/item/<item_key>/card")
 def item_card(item_key):
@@ -2626,7 +2721,14 @@ def library_add_item():
                 cands = pdf_oa_candidates(item, contact)
                 path, prov = pdf_download_candidates(item, cands, _download_dir(), timeout=15)
                 if path:
-                    lib.attach_pdf(item['key'], path, source=(prov or {}).get('source', 'oa_recovery'), original_filename=path.name, settings=read_settings())
+                    found_aid = str((prov or {}).get('arxiv_id') or '').strip()
+                    if found_aid and not str(item.get('arxiv_id') or '').strip():
+                        try:
+                            lib.update_item(item['key'], {'arxiv_id': found_aid})
+                        except Exception:
+                            pass
+                    att = lib.attach_pdf(item['key'], path, source=(prov or {}).get('source', 'oa_recovery'), original_filename=path.name, settings=read_settings())
+                    pdf_cleanup_temp(path, (att or {}).get('abs_path'))
                     pdf_attached = True
                     pdf_source = (prov or {}).get('source', 'OA')
                     item = lib.get_item(item['key'])
@@ -3129,7 +3231,13 @@ def library_import_bib():
                             cands = pdf_oa_candidates(item, contact)
                             dl_path, prov = pdf_download_candidates(item, cands, storage_dir, timeout=15)
                             if dl_path:
-                                lib.attach_pdf(
+                                found_aid = str((prov or {}).get('arxiv_id') or '').strip()
+                                if found_aid and not str(item.get('arxiv_id') or '').strip():
+                                    try:
+                                        lib.update_item(item['key'], {'arxiv_id': found_aid})
+                                    except Exception:
+                                        pass
+                                att = lib.attach_pdf(
                                     item['key'],
                                     dl_path,
                                     source=(prov or {}).get('source', 'oa_recovery'),
@@ -3137,6 +3245,7 @@ def library_import_bib():
                                     storage_dir=storage_dir,
                                     settings=settings,
                                 )
+                                pdf_cleanup_temp(dl_path, (att or {}).get('abs_path'))
                                 pdf_ok = True
                                 oa_recovered += 1
                                 pdf_note = f"OA PDF ({(prov or {}).get('source', 'OA')})"
@@ -3458,6 +3567,12 @@ def _recover_one_pdf(item_key):
     candidates = pdf_oa_candidates(meta, contact, pmcid=pmcid)
     path, provenance = pdf_download_candidates(meta, candidates, _download_dir())
     source = provenance.get('source', '') if provenance else ''
+    found_aid = str((provenance or {}).get('arxiv_id') or '').strip()
+    if found_aid and not str(meta.get('arxiv_id') or '').strip():
+        try:
+            _lib().update_item(item_key, {'arxiv_id': found_aid})
+        except Exception:
+            pass
     if not path:
         return {
             'key': item_key,
@@ -3471,7 +3586,7 @@ def _recover_one_pdf(item_key):
             'checked_sources': list(dict.fromkeys(c.get('source') for c in candidates)),
         }
     try:
-        attached, attach_detail = pdf_attach_local(_lib(), item_key, path, BASE_DIR / 'agent.log', source=source or 'oa_recovery')
+        attached, attach_detail = pdf_attach_local(_lib(), item_key, path, BASE_DIR / 'agent.log', source=source or 'oa_recovery', cleanup_source=True)
         if not attached:
             return {'key': item_key, 'title': meta.get('title'), 'ok': False, 'status': 'attach-failed', 'message': f'PDF available from {source}, but local attachment failed: {attach_detail}', 'path': str(path), 'pmcid': pmcid, 'pmc_url': pmc_url}
         auto_cfg = read_settings().get('automation') or {}
@@ -3488,6 +3603,7 @@ def _recover_one_pdf(item_key):
             'pdf_source': source,
             'pdf_version': (provenance or {}).get('version', ''),
             'pdf_license': (provenance or {}).get('license', ''),
+            'arxiv_id': found_aid or str(meta.get('arxiv_id') or ''),
             'pmcid': pmcid,
             'pmc_url': pmc_url,
             'summary_queued': bool(auto_cfg.get('auto_summary_after_accept', True)),
@@ -3959,16 +4075,16 @@ def _candidate_pdf_urls(cand):
     return urls
 
 def _download_candidate_pdf(cand):
-    meta={'title':cand.get('title',''),'doi':cand.get('doi',''),'url':cand.get('url',''),'extra':cand.get('extra','')}
+    meta={'title':cand.get('title',''),'authors':cand.get('authors',[]),'doi':cand.get('doi',''),'arxiv_id':cand.get('arxiv_id',''),'url':cand.get('url',''),'extra':cand.get('extra','')}
     contact=str((read_settings().get('pdf_recovery') or {}).get('unpaywall_email') or '').strip()
     candidates=[]
     for u in _candidate_pdf_urls(cand): candidates.append({'source':str(cand.get('source') or 'source API'),'url':u,'version':'','license':''})
     candidates += pdf_oa_candidates(meta,contact)
-    path,_=pdf_download_candidates(meta,candidates,_download_dir(),timeout=15)
-    return path
+    path,prov=pdf_download_candidates(meta,candidates,_download_dir(),timeout=15)
+    return path, (prov or {})
 
 def _attach_local_pdf_best_effort(agent,parent_key,path):
-    return pdf_attach_local(_lib(),parent_key,path,BASE_DIR/'agent.log',source='watch')
+    return pdf_attach_local(_lib(),parent_key,path,BASE_DIR/'agent.log',source='watch',cleanup_source=True)
 
 def _pdf_text_token_estimate(path):
     return pdf_token_estimate(path)
@@ -3984,22 +4100,17 @@ def _long_paper_threshold():
     return 60000
 
 def _auto_analyze_after_accept(item_key):
-    """Immediate full analysis after Accept when a PDF was attached; periodic scan remains a fallback."""
-    if not item_key: return
-    def worker():
-        for _ in range(60):
-            with _lock:
-                busy=_state.get('running',False)
-            if not busy:
-                if start_job('process',item_key,False): return
-            time.sleep(2)
-    threading.Thread(target=worker,daemon=True).start()
+    """Queue full analysis immediately after a PDF is attached; TaskQueueManager handles serialization."""
+    if not item_key:
+        return
+    try:
+        _enqueue_analysis_job('process', item_key, False)
+    except Exception:
+        pass
 
 
 _accept_bg_lock = threading.Lock()
 _watch_file_lock = threading.Lock()
-_accept_bg_queue = []
-_accept_bg_worker_running = False
 _accept_bg_state = {
     'active': False,
     'batch_id': '',
@@ -4057,6 +4168,7 @@ def _process_one_accept_enrichment(pair, auto_download_pdf, settings):
     cand = dict(pair.get('cand') or {})
     enriched_patch = {}
     pdf_path = None
+    pdf_prov = {}
     try:
         if not str(cand.get('abstract') or '').strip() or not str(cand.get('doi') or '').strip():
             found = enrich_metadata(str(cand.get('title') or ''), str(cand.get('doi') or ''))
@@ -4075,9 +4187,13 @@ def _process_one_accept_enrichment(pair, auto_download_pdf, settings):
         pass
     if auto_download_pdf:
         try:
-            pdf_path = _download_candidate_pdf(cand)
+            pdf_path, pdf_prov = _download_candidate_pdf(cand)
+            found_aid = str((pdf_prov or {}).get('arxiv_id') or '').strip()
+            if found_aid and not str(cand.get('arxiv_id') or '').strip():
+                enriched_patch['arxiv_id'] = found_aid
         except Exception:
             pdf_path = None
+            pdf_prov = {}
     token_est = _pdf_text_token_estimate(pdf_path) if pdf_path else 0
     return {
         'cid': cid,
@@ -4088,127 +4204,127 @@ def _process_one_accept_enrichment(pair, auto_download_pdf, settings):
     }
 
 
-def _accept_enrichment_worker():
-    global _accept_bg_worker_running
+def _run_accept_enrichment_batch(batch, progress_cb=None):
+    batch_id = uuid.uuid4().hex[:10]
+    total = len(batch)
+    start_msg = f"Enriching & fetching PDFs 0/{total}..."
+    with _accept_bg_lock:
+        _accept_bg_state.update({
+            'active': True,
+            'batch_id': batch_id,
+            'total': total,
+            'done': 0,
+            'recovered_pdfs': 0,
+            'enriched': 0,
+            'message': start_msg,
+        })
+    if callable(progress_cb):
+        progress_cb('enriching', start_msg)
     try:
-        while True:
-            with _accept_bg_lock:
-                if not _accept_bg_queue:
-                    _accept_bg_worker_running = False
-                    return
-                batch = list(_accept_bg_queue)
-                _accept_bg_queue.clear()
-                batch_id = uuid.uuid4().hex[:10]
-                _accept_bg_state.update({
-                    'active': True,
-                    'batch_id': batch_id,
-                    'total': len(batch),
-                    'done': 0,
-                    'recovered_pdfs': 0,
-                    'enriched': 0,
-                    'message': f"Enriching & fetching PDFs 0/{len(batch)}...",
-                })
-            settings = read_settings()
-            auto_cfg = settings.get('automation') or {}
-            auto_download_pdf = bool(auto_cfg.get('auto_download_pdf', True))
-            auto_summary = bool(auto_cfg.get('auto_summary_after_accept', True))
-            lib = _lib()
-            threshold = _long_paper_threshold()
-            db_updates = []
-            attached_keys = []
-            touched_keys = []
-            cand_updates = {}
-            done_count = 0
-            pdf_count = 0
-            enrich_count = 0
+        settings = read_settings()
+        auto_cfg = settings.get('automation') or {}
+        auto_download_pdf = bool(auto_cfg.get('auto_download_pdf', True))
+        auto_summary = bool(auto_cfg.get('auto_summary_after_accept', True))
+        lib = _lib()
+        threshold = _long_paper_threshold()
+        attached_keys = []
+        touched_keys = []
+        cand_updates = {}
+        done_count = 0
+        pdf_count = 0
+        enrich_count = 0
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(_process_one_accept_enrichment, pair, auto_download_pdf, settings) for pair in batch]
-                for fut in futures:
-                    try:
-                        res = fut.result()
-                    except Exception:
-                        res = None
-                    done_count += 1
-                    if res:
-                        cid = res['cid']
-                        item_key = res['item_key']
-                        touched_keys.append(item_key)
-                        patch = res.get('enriched_patch') or {}
-                        attached = False
-                        pdf_str = res.get('pdf_path') or ''
-                        token_est = int(res.get('token_est') or 0)
-                        if patch:
-                            try:
-                                cur = lib.get_item(item_key)
-                                if cur:
-                                    safe_patch = {k: v for k, v in patch.items() if v and not str(cur.get(k) or '').strip()}
-                                    if safe_patch:
-                                        lib.update_item(item_key, safe_patch)
-                                        enrich_count += 1
-                            except Exception:
-                                pass
-                        if pdf_str:
-                            try:
-                                cur = lib.get_item(item_key)
-                                if cur and not cur.get('has_pdf'):
-                                    attached, _ = _attach_local_pdf_best_effort(lib, item_key, Path(pdf_str))
-                                    if attached:
-                                        pdf_count += 1
-                                        if auto_summary and token_est < threshold:
-                                            attached_keys.append(item_key)
-                            except Exception:
-                                attached = False
-                        cand_updates[cid] = {
-                            'local_pdf': pdf_str,
-                            'pdf_attached': bool(attached),
-                            'pdf_token_estimate': token_est,
-                            'long_paper_threshold': threshold,
-                        }
-                        if patch.get('abstract'):
-                            cand_updates[cid]['abstract'] = patch['abstract']
-                        if patch.get('doi'):
-                            cand_updates[cid]['doi'] = patch['doi']
-                    with _accept_bg_lock:
-                        _accept_bg_state.update({
-                            'done': done_count,
-                            'recovered_pdfs': pdf_count,
-                            'enriched': enrich_count,
-                            'message': f"Enriching & fetching PDFs {done_count}/{len(batch)}...",
-                        })
-
-            if cand_updates:
-                with _watch_file_lock:
-                    rows = _json_read(WATCH_CANDIDATES_FILE, [])
-                    for row in rows:
-                        upd = cand_updates.get(row.get('id'))
-                        if upd:
-                            row.update(upd)
-                    _json_write(WATCH_CANDIDATES_FILE, rows)
-
-            try:
-                _refresh_dashboard_snapshot(sync_mirror=True)
-            except Exception:
-                pass
-            unique_touched = list(dict.fromkeys(k for k in touched_keys if k))
-            if unique_touched:
-                _schedule_local_index(only_keys=unique_touched)
-            if auto_summary and attached_keys:
-                _auto_analyze_after_accept(attached_keys[0])
-
-            summary = f"Accepted batch ready: {enrich_count} enriched, {pdf_count} PDF(s) attached."
-            with _accept_bg_lock:
-                if not _accept_bg_queue:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(_process_one_accept_enrichment, pair, auto_download_pdf, settings) for pair in batch]
+            for fut in futures:
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                done_count += 1
+                if res:
+                    cid = res['cid']
+                    item_key = res['item_key']
+                    touched_keys.append(item_key)
+                    patch = res.get('enriched_patch') or {}
+                    attached = False
+                    pdf_str = res.get('pdf_path') or ''
+                    token_est = int(res.get('token_est') or 0)
+                    if patch:
+                        try:
+                            cur = lib.get_item(item_key)
+                            if cur:
+                                safe_patch = {k: v for k, v in patch.items() if v and not str(cur.get(k) or '').strip()}
+                                if safe_patch:
+                                    lib.update_item(item_key, safe_patch)
+                                    enrich_count += 1
+                        except Exception:
+                            pass
+                    if pdf_str:
+                        try:
+                            cur = lib.get_item(item_key)
+                            if cur and not cur.get('has_pdf'):
+                                attached, _ = _attach_local_pdf_best_effort(lib, item_key, Path(pdf_str))
+                                if attached:
+                                    pdf_count += 1
+                                    if auto_summary and token_est < threshold:
+                                        attached_keys.append(item_key)
+                        except Exception:
+                            attached = False
+                    cand_updates[cid] = {
+                        'local_pdf': pdf_str,
+                        'pdf_attached': bool(attached),
+                        'pdf_token_estimate': token_est,
+                        'long_paper_threshold': threshold,
+                    }
+                    if patch.get('abstract'):
+                        cand_updates[cid]['abstract'] = patch['abstract']
+                    if patch.get('doi'):
+                        cand_updates[cid]['doi'] = patch['doi']
+                    if patch.get('arxiv_id'):
+                        cand_updates[cid]['arxiv_id'] = patch['arxiv_id']
+                prog_msg = f"Enriching & fetching PDFs {done_count}/{total}..."
+                with _accept_bg_lock:
                     _accept_bg_state.update({
-                        'active': False,
                         'done': done_count,
                         'recovered_pdfs': pdf_count,
                         'enriched': enrich_count,
-                        'message': summary,
-                        'finished_at': datetime.now().isoformat(timespec='seconds'),
+                        'message': prog_msg,
                     })
-                    _accept_bg_worker_running = False
-                    return
+                if callable(progress_cb):
+                    progress_cb('enriching', prog_msg)
+
+        if cand_updates:
+            with _watch_file_lock:
+                rows = _json_read(WATCH_CANDIDATES_FILE, [])
+                for row in rows:
+                    upd = cand_updates.get(row.get('id'))
+                    if upd:
+                        row.update(upd)
+                _json_write(WATCH_CANDIDATES_FILE, rows)
+
+        try:
+            _refresh_dashboard_snapshot(sync_mirror=True)
+        except Exception:
+            pass
+        unique_touched = list(dict.fromkeys(k for k in touched_keys if k))
+        if unique_touched:
+            _schedule_local_index(only_keys=unique_touched)
+        if auto_summary and attached_keys:
+            for ak in dict.fromkeys(attached_keys):
+                _auto_analyze_after_accept(ak)
+
+        summary = f"Accepted batch ready: {enrich_count} enriched, {pdf_count} PDF(s) attached."
+        with _accept_bg_lock:
+            _accept_bg_state.update({
+                'active': False,
+                'done': done_count,
+                'recovered_pdfs': pdf_count,
+                'enriched': enrich_count,
+                'message': summary,
+                'finished_at': datetime.now().isoformat(timespec='seconds'),
+            })
+        return summary
     except Exception:
         with _accept_bg_lock:
             _accept_bg_state.update({
@@ -4216,32 +4332,26 @@ def _accept_enrichment_worker():
                 'message': 'Background enrichment encountered an error.',
                 'finished_at': datetime.now().isoformat(timespec='seconds'),
             })
-            _accept_bg_worker_running = False
         try:
             with open(BASE_DIR / 'agent.log', 'a', encoding='utf-8') as f:
                 f.write('\nACCEPT ENRICHMENT ERROR\n' + traceback.format_exc() + '\n')
         except Exception:
             pass
+        raise
 
 
 def _enqueue_post_accept_enrichment(accepted_pairs):
-    global _accept_bg_worker_running
     if not accepted_pairs:
-        return
-    with _accept_bg_lock:
-        _accept_bg_queue.extend(accepted_pairs)
-        _accept_bg_state['active'] = True
-        total_pending = len(_accept_bg_queue) if not _accept_bg_worker_running else max(_accept_bg_state.get('total', 0), len(_accept_bg_queue))
-        if not _accept_bg_worker_running:
-            _accept_bg_state.update({
-                'total': total_pending,
-                'done': 0,
-                'recovered_pdfs': 0,
-                'enriched': 0,
-                'message': f"Enriching & fetching PDFs 0/{total_pending}...",
-            })
-            _accept_bg_worker_running = True
-            threading.Thread(target=_accept_enrichment_worker, daemon=True).start()
+        return None
+    batch = list(accepted_pairs)
+    n = len(batch)
+    label = f"Enrich & fetch PDFs ({n} paper{'s' if n != 1 else ''})"
+    return _task_queue.enqueue(
+        kind='accept_enrichment',
+        label=label,
+        fn=lambda progress_cb: _run_accept_enrichment_batch(batch, progress_cb=progress_cb),
+        meta={'count': n},
+    )
 
 
 @app.post('/watch/candidate/<cid>/accept')
@@ -4515,7 +4625,16 @@ def home():
     return redirect('/dashboard')
 
 @app.get('/settings-page')
-def settings_page(): return Response((TEMPLATE_DIR/'settings.html').read_text(encoding='utf-8'), mimetype='text/html')
+def settings_page():
+    html = (TEMPLATE_DIR / 'settings.html').read_text(encoding='utf-8')
+    html = re.sub(
+        r'(<span[^>]*id="settingsAppVersion"[^>]*>)v\d+\.\d+\.\d+(</span>)',
+        lambda m: m.group(1) + 'v' + SERVICE_VERSION + m.group(2),
+        html,
+        count=1,
+        flags=re.I,
+    )
+    return Response(html, mimetype='text/html', headers={'Cache-Control': 'no-store, max-age=0'})
 
 @app.get("/history")
 def history_page():
@@ -4536,14 +4655,16 @@ def _startup_self_check():
     required = [
         TEMPLATE_DIR / 'dashboard.html', TEMPLATE_DIR / 'settings.html', TEMPLATE_DIR / 'history.html',
         STATIC_DIR / 'app.css', STATIC_DIR / 'js' / 'core.js', STATIC_DIR / 'js' / 'roadmap.js',
+        STATIC_DIR / 'vendor' / 'katex' / 'katex.min.js', STATIC_DIR / 'vendor' / 'katex' / 'katex.min.css',
         BASE_DIR / 'core' / 'research_card.py', BASE_DIR / 'core' / 'local_library.py',
         BASE_DIR / 'core' / 'local_mirror.py', BASE_DIR / 'core' / 'bib_io.py',
         BASE_DIR / 'core' / 'local_llm.py', BASE_DIR / 'core' / 'roadmap_service.py',
+        BASE_DIR / 'core' / 'task_queue.py',
     ]
     missing = [str(x.relative_to(BASE_DIR)) for x in required if not x.is_file()]
     if missing:
         raise RuntimeError('Incomplete Literature Agent installation; missing: ' + ', '.join(missing))
-    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile'}
+    required_routes={'/models/settings','/llm/settings','/llm/test','/local-llm/settings','/local-llm/test','/local-llm/status','/local-llm/models','/library/mirror/status','/library/mirror/sync','/library/backup/status','/library/backup/run','/library/import-bib','/library/export','/library/quick-add','/library/roadmap','/library/roadmaps','/library/roadmap/<rid>','/library/roadmap/<rid>/milestones','/item/<item_key>/pdf/resolve','/item/<item_key>/citations','/watch/compile','/jobs/queue','/jobs/reorder','/jobs/cancel'}
     actual={r.rule for r in app.url_map.iter_rules()}
     missing_routes=sorted(required_routes-actual)
     if missing_routes:

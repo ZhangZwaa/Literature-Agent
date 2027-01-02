@@ -1,6 +1,6 @@
 import json, os, urllib.parse, urllib.request, urllib.error, re, time
 
-UA = 'Literature-Agent/2.4.0 (personal scholarly search)'
+UA = 'Literature-Agent/2.4.1 (personal scholarly search)'
 _COOLDOWN_UNTIL = 0.0
 
 

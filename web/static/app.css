@@ -131,3 +131,55 @@ body.library-expanded-mode .compacttree{max-height:calc(100vh - 220px);min-heigh
 .roadmapMilestoneRow a{color:#1769e0;text-decoration:none}
 .roadmapMilestoneRow a:hover{text-decoration:underline}
 
+/* v2.4.1 5-card KPI bar, grouped toolbar, offline KaTeX/.math, queue & analyses modals, sticky roadmap rail */
+.cards{grid-template-columns:repeat(5,1fr)}
+@media(max-width:920px){.cards{grid-template-columns:repeat(2,1fr)}}
+.cardClickable{cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.cardClickable:hover{border-color:#b8c7dc;box-shadow:0 2px 8px rgba(23,105,224,.08)}
+.cardSub{font-size:11.5px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.paperToolbar{row-gap:6px;column-gap:6px;align-items:center}
+.toolbarGroup{display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap}
+.toolbarSep{display:inline-block;width:1px;height:20px;background:#dfe3e8;margin:0 2px;flex:0 0 auto}
+.toolbarDangerSep{display:inline-block;width:1px;height:20px;background:#f0c7c4;margin:0 6px;flex:0 0 auto}
+
+.math{font-family:"Cambria Math","STIX Two Math","Times New Roman",Georgia,serif;font-size:1.03em}
+sub,sup{line-height:0}
+.katex{font-size:1.03em}
+.katex-display{margin:.45em 0;overflow-x:auto;overflow-y:hidden}
+
+.queueSection{margin-bottom:14px}
+.queueSection h3{margin:0 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:#4f5963}
+.queueRow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid #e4e8ec;border-radius:8px;background:#fafbfc;margin-bottom:6px;font-size:13px}
+.queueRowMain{flex:1;min-width:0}
+.queueRowTitle{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queueRowActions{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.queueBadge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:#eef3f8;color:#334155}
+.queueBadge.running{background:#e8f0fe;color:#174ea6}
+.queueBadge.done{background:#e6f4ea;color:#137333}
+.queueBadge.failed{background:#fce8e6;color:#b3261e}
+.queueBadge.cancelled{background:#f1f5f9;color:#64748b}
+
+.roadmapSvgViewport{position:relative;overflow-x:auto;border:1px solid #e5e9f0;border-radius:8px;background:#fafbfc}
+.roadmapSvgBox{overflow:visible;border:0;border-radius:0;background:transparent;padding:0}
+.roadmapSvgBox svg{display:block;max-width:none;height:auto}
+.roadmapStickyRail{position:sticky;left:0;top:0;width:0;height:0;overflow:visible;z-index:3;pointer-events:none}
+.roadmapStickyRailInner{position:relative;width:152px;pointer-events:none}
+.roadmapStickyTrack{position:absolute;left:14px;width:152px;display:flex;align-items:center;padding:0 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#1e293b;line-height:1.2;box-shadow:2px 0 6px rgba(15,23,42,.04);word-break:break-word}
+.rmNode,.rmEdge{transition:opacity .15s ease,stroke .15s ease,stroke-width .15s ease}
+.rmNode.rm-dim,.rmEdge.rm-dim{opacity:.18!important}
+.rmNode.rm-focus rect:first-of-type{stroke:#1769e0;stroke-width:2.2}
+.rmEdge.rm-focus{opacity:1!important;stroke:#1769e0!important;stroke-width:2.4!important}
+
+.roadmapReadingTier{border:1px solid #e5e9f0;border-radius:8px;padding:10px 12px;background:#fbfcfe;margin-bottom:8px}
+.roadmapReadingTierTitle{font-weight:700;font-size:13.5px;color:#1e293b;margin-bottom:6px}
+.roadmapReadingRow{padding:6px 0;border-top:1px solid #edf0f2;font-size:13px;line-height:1.45}
+.roadmapReadingRow:first-of-type{border-top:0}
+.roadmapReadingRow a{color:#1769e0;cursor:pointer;text-decoration:none;font-weight:600}
+.roadmapReadingRow a:hover{text-decoration:underline}
+.roadmapRoleTag{display:inline-block;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:700;margin-left:5px;vertical-align:middle;background:#eef2f6;color:#334155}
+.roadmapRoleTag.role-foundational{background:#f3e8ff;color:#6d28d9}
+.roadmapRoleTag.role-method{background:#dbeafe;color:#1d4ed8}
+.roadmapRoleTag.role-benchmark{background:#fef3c7;color:#b45309}
+.roadmapRoleTag.role-application{background:#d1fae5;color:#047857}
+.roadmapRoleTag.role-survey{background:#cffafe;color:#0e7490}

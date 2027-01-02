@@ -369,6 +369,7 @@ ACCURACY RULES
 5. Do not repeat the same fact across sections unless essential for comprehension.
 6. Do not use markdown tables.
 7. Do not write anything after "Why useful to me:".
+8. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (core bottleneck in [Problem], core method/mechanism/scale in [Approach], headline quantitative gains and takeaway in [Results]). Never bold entire sentences or paragraphs. Wrap inline math symbols, Greek letters, subscripts/superscripts, inequalities, and formulas in standard $...$ LaTeX delimiters (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
 
 PAPER METADATA
 Title: {title}
@@ -402,16 +403,16 @@ Existing Folder: <List ALL well-fitting path(s) (typically 1-4, separated by " ;
 New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose 1-2 reusable, topic-level subcategories (separated by " ; ") under the best Allowed Top-Level Root (depth >= 2), each with a fit percentage like "03_Review -> LLM_Agents (90%)". Do not propose a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest 1-2 cleaner reusable topic-level subfolders with fit percentages; otherwise write NONE.>
 
 [Problem]
-In one compact paragraph, explain the concrete scientific/technical problem, why it matters, and what limitation in prior work motivates this paper. Usually 2-4 sentences.
+In one compact paragraph, explain the concrete scientific/technical problem, why it matters, and what limitation in prior work motivates this paper. Usually 2-4 sentences. Bold 2-4 key phrases (especially the core bottleneck).
 
 [Approach]
-In one or two compact paragraphs, explain what the authors actually proposed or did. Include the study/data design and the technically important mechanism, model, experiment, analysis, or validation strategy. Include sample/data scale only when it materially affects interpretation. The reader should understand HOW the paper addressed the problem.
+In one or two compact paragraphs (split into 2 short paragraphs when dense), explain what the authors actually proposed or did. Include the study/data design and the technically important mechanism, model, experiment, analysis, or validation strategy. Include sample/data scale only when it materially affects interpretation. The reader should understand HOW the paper addressed the problem. Bold 2-4 key phrases (core method, mechanism, or scale).
 
 [Results]
-In one or two compact paragraphs, explain what happened and whether the approach solved the stated problem. Preserve the most important quantitative results and comparisons. End with the practical/scientific implication supported by the evidence. Avoid a long bullet inventory.
+In one or two compact paragraphs (split into 2 short paragraphs when dense), explain what happened and whether the approach solved the stated problem. Preserve the most important quantitative results and comparisons. End with the practical/scientific implication supported by the evidence. Avoid a long bullet inventory. Bold 2-4 key metrics or headline conclusions.
 
 [Limitations]
-2-4 compact bullets containing only limitations that materially affect interpretation, generalization, reproducibility, or practical use. Prefer author-stated limitations. Label inferred limitations "AI assessment".
+2-4 compact bullets containing only limitations that materially affect interpretation, generalization, reproducibility, or practical use. Start each bullet with a short bold lead-in label (e.g., "- **Single-label ambiguity:** ..."). Prefer author-stated limitations. Label inferred limitations "AI assessment".
 
 [Reproducibility]
 One compact line: Data: ... | Code: ... | Software/Repository: ... | Supplement: ...
@@ -449,6 +450,7 @@ STRICT EVIDENCE RULES
 4. If a section is not supported by the abstract, write "Not stated in abstract." Do not infer it.
 5. Keep the card compact. Do not use markdown tables.
 6. Do not write anything after "Why useful to me:".
+7. Formatting and math: selectively bold (**...**) 2-4 key phrases or headline metrics per section (never bold entire sentences). Split [Approach] or [Results] into 2 short paragraphs only if dense. In [Limitations], start each bullet with a short bold lead-in label (e.g., "- **Sample scope:** ..."). Wrap inline math symbols, Greek letters, subscripts/superscripts, inequalities, and formulas in standard $...$ LaTeX delimiters (e.g., $w_0 = 10$, $\\sqrt{{2/N}}$, $P < 0.01$, $10^{{-36}}$). Always write currency as USD instead of $.
 
 TITLE: {title}
 DOI: {doi if doi else "Not stated"}
@@ -477,16 +479,16 @@ Existing Folder: <List ALL well-fitting path(s) (typically 1-4, separated by " ;
 New Folder Suggestion: <REQUIRED whenever Existing Folder is NONE: propose 1-2 reusable, topic-level subcategories (separated by " ; ") under the best Allowed Top-Level Root (depth >= 2), each with a fit percentage like "03_Review -> LLM_Agents (90%)". Do not propose a narrow single-paper-specific title. Even when an existing subfolder is matched (especially a broad catch-all like Fundamental), you may optionally suggest 1-2 cleaner reusable topic-level subfolders with fit percentages; otherwise write NONE.>
 
 [Problem]
-What problem or question the abstract says the paper addresses. 1 compact paragraph.
+What problem or question the abstract says the paper addresses. 1 compact paragraph. Bold 2-4 key phrases.
 
 [Approach]
-What the abstract explicitly says the authors did. 1 compact paragraph.
+What the abstract explicitly says the authors did. 1-2 compact paragraphs. Bold 2-4 key phrases.
 
 [Results]
-Only abstract-reported findings and quantitative results. If absent, write "Not stated in abstract."
+Only abstract-reported findings and quantitative results (1-2 compact paragraphs). Bold 2-4 key metrics or conclusions. If absent, write "Not stated in abstract."
 
 [Limitations]
-Only limitations explicitly stated in the abstract. Otherwise write "Not stated in abstract."
+Only limitations explicitly stated in the abstract (bullets starting with a short bold lead-in label). Otherwise write "Not stated in abstract."
 
 [Reproducibility]
 Only data/code/software/repository information explicitly stated in the abstract. Otherwise write "Not stated in abstract."

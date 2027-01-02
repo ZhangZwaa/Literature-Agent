@@ -271,7 +271,10 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     pool_by_key = {str(row.get('key') or ''): (s1, row) for s1, row in stage1}
 
     # Include semantic hits across the whole scope even when lexical overlap is zero (e.g. Chinese -> English).
+    VEC_ABS_FLOOR = 0.45
+    VEC_REL_RATIO = 0.78
     vec_ranked = []
+    best_vs = 0.0
     if has_vectors:
         item_lookup = {str(r.get('key') or ''): r for r in items}
         in_scope_vecs = sorted(
@@ -280,13 +283,15 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
             reverse=True,
         )
         best_vs = in_scope_vecs[0][1] if in_scope_vecs else 0.0
-        min_vs = 0.20 if stage1_list else max(0.18, best_vs * 0.65)
+        zero_lex_floor = max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
         for ik, vs in in_scope_vecs:
-            if vs < min_vs:
-                continue
-            vec_ranked.append((ik, vs))
-            if ik not in pool_by_key and len(vec_ranked) <= pool_limit:
-                pool_by_key[ik] = (0.0, item_lookup[ik])
+            if ik in pool_by_key:
+                if vs >= 0.30:
+                    vec_ranked.append((ik, vs))
+            elif vs >= zero_lex_floor:
+                vec_ranked.append((ik, vs))
+                if len(vec_ranked) <= pool_limit:
+                    pool_by_key[ik] = (0.0, item_lookup[ik])
 
     if not pool_by_key:
         return [], {'screened': screened_total, 'prefiltered': 0, 'eligible': 0, 'author_filter': author_constraint, 'author_matches': len(items) if author_constraint else None, 'retrieval_mode': 'hybrid_rrf' if has_vectors else 'bm25'}
@@ -320,7 +325,6 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
     combined = []
     if has_vectors and vec_rank:
         rrf_k = 60.0
-        max_possible_rrf = (1.0 / (rrf_k + 1.0)) * (2.0 if lex_rank else 1.0)
         for raw_score, coverage, ik, row, abstract in lex_scored:
             lr = lex_rank.get(ik)
             vr = vec_rank.get(ik)
@@ -328,17 +332,25 @@ def retrieve(cache, question, limit=8, collection_key=None, include_subcollectio
                 continue
             rrf = (1.0 / (rrf_k + lr) if lr is not None else 0.0) + (1.0 / (rrf_k + vr) if vr is not None else 0.0)
             vsim = max(0.0, float(vec_map.get(ik, 0.0)))
-            combined.append((rrf, coverage, vsim, raw_score, row, abstract, max_possible_rrf))
+            combined.append((rrf, coverage, vsim, raw_score, lr is not None and raw_score > 0, row, abstract))
+        # Use RRF strictly for ordering; gate and score using real cosine and lexical signals.
         combined.sort(key=lambda x: (x[0], x[2], x[3]), reverse=True)
         out = []
-        top_rrf = combined[0][0] if combined else 1.0
-        pure_semantic = not bool(lex_rank)
-        for rrf, coverage, vsim, raw_score, row, abstract, max_rrf in combined:
-            rel_rrf = 100.0 * rrf / max(top_rrf, max_rrf * 0.5, 1e-9)
-            if pure_semantic:
-                relevance = min(100, round(max(rel_rrf * 0.55 + vsim * 45.0, vsim * 100.0), 1))
+        zero_lex_floor = max(VEC_ABS_FLOOR, best_vs * VEC_REL_RATIO)
+        for _rrf, coverage, vsim, raw_score, has_lex, row, abstract in combined:
+            if not has_lex and vsim < zero_lex_floor:
+                continue
+            if has_lex and vsim > 0 and coverage < 0.25 and raw_score < 2.5 and vsim < VEC_ABS_FLOOR:
+                continue
+            vec_score = max(0.0, min(100.0, (vsim - 0.25) / 0.65 * 100.0))
+            lex_score = min(100.0, coverage * 62.0 + min(38.0, raw_score * 3.2))
+            if not has_lex:
+                relevance = round(vec_score, 1)
+            elif vsim > 0:
+                hi, lo = (lex_score, vec_score) if lex_score >= vec_score else (vec_score, lex_score)
+                relevance = round(min(100.0, hi * 0.75 + lo * 0.25), 1)
             else:
-                relevance = min(100, round(rel_rrf * 0.65 + coverage * 15.0 + vsim * 25.0, 1))
+                relevance = round(lex_score, 1)
             if relevance < float(threshold):
                 continue
             ev = _evidence_level(row)

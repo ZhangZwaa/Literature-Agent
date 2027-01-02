@@ -68,13 +68,60 @@ function normalizeMathText(value){
   s=s.replace(/_([0-9A-Za-z])/g,(m,x)=>sub[x]||x);
   return s;
 }
+function _isLikelyCurrency(expr, afterChar){
+  const t=String(expr||'').trim();
+  if(!t)return true;
+  if(/^\d+(?:[.,]\d+)?(?:\s*(?:to|and|-|–|per|\/|k|m|b|million|billion|thousand|usd|eur|gbp|cny))?$/i.test(t))return true;
+  if(/^\d+(?:[.,]\d+)?\s+[A-Za-z]{2,}/.test(t)&&!/[\\^_=<>+\-*\/]/.test(t))return true;
+  if(/^[A-Za-z]/.test(afterChar||'')&&/^\d/.test(t))return true;
+  return false;
+}
+function _wrapLegacyMathTokens(s){
+  // Wrap standalone sub/sup formulas, sqrt blocks, and Greek/operator math runs in .math typography.
+  const tags=[];
+  const stash=m=>{const idx=tags.length;tags.push(m);return `\x00MTOK${idx}\x00`;};
+  s=s.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi,stash);
+  s=s.replace(/<span class="math-sqrt">[\s\S]*?<\/span><\/span>/g,m=>stash(`<span class="math">${m}</span>`));
+  s=s.replace(/(?:[A-Za-zα-ωΑ-Ω0-9()]+(?:<(?:sub|sup)>[^<]+<\/(?:sub|sup)>)+)/g,m=>stash(`<span class="math">${m}</span>`));
+  s=s.replace(/(?<![A-Za-z0-9_&;])([α-ωΑ-Ω][α-ωΑ-Ω0-9\s=<>≤≥≠≈∼±×·∞→←⇒⇔∈∉⊂⊆∪∩∀∃∇∂∑∏∫⊤⊥ℓ°∘]*[α-ωΑ-Ω0-9]?|[≤≥≠≈∼±×∞→←⇒⇔∈∉⊂⊆∪∩∀∃∇∂∑∏∫])/g,m=>stash(`<span class="math">${m}</span>`));
+  for(let i=0;i<2;i++)s=s.replace(/\x00MTOK(\d+)\x00/g,(_,i)=>tags[Number(i)]||'');
+  return s;
+}
 function mathEsc(value){
-  let s=esc(String(value||''));
-  // Protect URLs so underscores inside links are never interpreted as subscripts.
+  const raw=String(value||'');
+  const katexAvailable=(typeof globalThis!=='undefined'&&globalThis.katex&&typeof globalThis.katex.renderToString==='function');
+  // Protect raw URLs before KaTeX or legacy subscript parsing.
   const urls=[];
-  s=s.replace(/https?:\/\/[^\s<>"'()]+(?:\([^\s<>"']*\)[^\s<>"'()]*)*/g,(u)=>{
+  let s=raw.replace(/https?:\/\/[^\s<>"'()]+(?:\([^\s<>"']*\)[^\s<>"'()]*)*/g,(u)=>{
     const idx=urls.length;urls.push(u);return `\x00URL${idx}\x00`;
   });
+  const katexBlocks=[];
+  if(katexAvailable){
+    const renderTex=(expr,displayMode)=>{
+      try{
+        const html=globalThis.katex.renderToString(String(expr||'').trim(),{
+          displayMode:!!displayMode,
+          throwOnError:false,
+          strict:'ignore',
+          output:'html',
+        });
+        const idx=katexBlocks.length;
+        katexBlocks.push(`<!--katex-->${html}<!--/katex-->`);
+        return `\x00KATEX${idx}\x00`;
+      }catch(e){
+        return null;
+      }
+    };
+    s=s.replace(/\$\$([\s\S]+?)\$\$/g,(m,expr)=>renderTex(expr,true)||m);
+    s=s.replace(/\\\[([\s\S]+?)\\\]/g,(m,expr)=>renderTex(expr,true)||m);
+    s=s.replace(/\\\((.+?)\\\)/g,(m,expr)=>renderTex(expr,false)||m);
+    s=s.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?![A-Za-z0-9])/g,(m,expr,offset,whole)=>{
+      const after=whole[offset+m.length]||'';
+      if(_isLikelyCurrency(expr,after))return m;
+      return renderTex(expr,false)||m;
+    });
+  }
+  s=esc(s);
   for(let i=0;i<2;i++){
     s=s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,(_,a,b)=>{
       const sa=a.trim(),sb=b.trim();
@@ -84,7 +131,9 @@ function mathEsc(value){
     });
   }
   s=_applyLatexSymbols(s);
-  s=_unwrapMathDelimiters(s);
+  if(!katexAvailable){
+    s=_unwrapMathDelimiters(s);
+  }
   // Safe HTML subscripts/superscripts without breaking snake_case identifiers like Data_Curation or Cortex_5.
   s=s.replace(/([A-Za-z0-9α-ωΑ-Ω\)\]]|<\/sup>)_\{([^{}\n]+)\}/g,'$1<sub>$2</sub>');
   s=s.replace(/([A-Za-z0-9α-ωΑ-Ω\)\]]|<\/sub>)\^\{([^{}\n]+)\}/g,'$1<sup>$2</sup>');
@@ -95,20 +144,23 @@ function mathEsc(value){
     s=s.replace(/√\[([^\[\]\n]+)\]\{([^{}\n]+)\}/g,'<span class="math-sqrt"><sup class="math-root-idx">$1</sup>√<span class="math-radicand">$2</span></span>');
     s=s.replace(/√\{([^{}\n]+)\}/g,'<span class="math-sqrt">√<span class="math-radicand">$1</span></span>');
   }
-  s=s.replace(/\x00URL(\d+)\x00/g,(_,i)=>urls[Number(i)]||'');
+  s=_wrapLegacyMathTokens(s);
+  s=s.replace(/\x00URL(\d+)\x00/g,(_,i)=>esc(urls[Number(i)]||''));
+  s=s.replace(/\x00KATEX(\d+)\x00/g,(_,i)=>katexBlocks[Number(i)]||'');
   return s;
 }
 function applyInlineEmphasis(htmlStr){
   let s=String(htmlStr||'');
   const tags=[];
   const stash=(m)=>{const idx=tags.length;tags.push(m);return `\x00TAG${idx}\x00`;};
-  // Stash anchor elements and existing HTML tags so math/link markup is never corrupted.
+  // Stash KaTeX blocks FIRST so asterisks inside formulas (e.g. $x^*$) are never italicized.
+  s=s.replace(/<!--katex-->[\s\S]*?<!--\/katex-->/g,stash);
   s=s.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi,stash);
   s=s.replace(/<[^>]+>/g,stash);
   s=s.replace(/\*\*([^*\n]+?)\*\*/g,'<strong>$1</strong>');
   // Single-asterisk italic only with non-space inner edges; never treat _..._ as italic.
   s=s.replace(/(^|[^\w*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?![\w*])/g,'$1<em>$2</em>');
-  for(let i=0;i<2;i++){
+  for(let i=0;i<3;i++){
     s=s.replace(/\x00TAG(\d+)\x00/g,(_,idx)=>tags[Number(idx)]||'');
   }
   return s;
@@ -130,6 +182,8 @@ function formatCardBody(text){
   let s=mathEsc(text||'');
   const links=[];
   const stashLink=(html)=>{const idx=links.length;links.push(html);return `\x00LINK${idx}\x00`;};
+  // Stash KaTeX blocks so URL detection or emphasis never alters formula markup.
+  s=s.replace(/<!--katex-->[\s\S]*?<!--\/katex-->/g,stashLink);
   // Markdown links [label](https://...)
   s=s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s<>"')]+)\)/g,(_,label,url)=>{
     return stashLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
@@ -181,9 +235,9 @@ function formatLocalTimestamp(v){
 function dateOnly(v){let s=String(v||'');let m=s.match(/^(\d{4}-\d{2}-\d{2})/);return m?m[1]:s}
 function stripPriority(v){return String(v||'').replace(/\s*\|\s*Priority\s*:\s*[^|\n]+(?=\s*\||$)/ig,'').replace(/(^|\n)\s*Priority\s*:\s*[^\n]+/ig,'$1').replace(/\s*\|\s*\|\s*/g,' | ').trim()}
 
-function closeModal(id){document.getElementById(id).style.display='none'}
-function openModal(id){document.getElementById(id).style.display='flex'}
-let _toastTimer=null,_jobSeenInit=false,_jobWasRunning=false,_lastNotifiedFinishedAt='',_acceptBgSeenInit=false,_acceptBgWasActive=false,_lastAcceptNotifiedAt='';
+function closeModal(id){const el=document.getElementById(id);if(el)el.style.display='none';if(id==='taskQueueModal'&&typeof _stopTaskQueuePoll==='function')_stopTaskQueuePoll()}
+function openModal(id){const el=document.getElementById(id);if(el)el.style.display='flex'}
+let _toastTimer=null,_jobSeenInit=false,_jobWasRunning=false,_lastNotifiedFinishedAt='',_lastSeenQueueJobId='',_handledJobIds=new Set(),_acceptBgSeenInit=false,_acceptBgWasActive=false,_lastAcceptNotifiedAt='';
 function showToast(message,type='info'){
   const el=document.getElementById('toastBanner'),tx=document.getElementById('toastText');
   if(!el||!tx)return;
@@ -199,8 +253,101 @@ function dismissToast(){
   if(_toastTimer){clearTimeout(_toastTimer);_toastTimer=null}
   if(el)el.style.display='none';
 }
-function markJobToastHandled(finishedAt){if(finishedAt)_lastNotifiedFinishedAt=String(finishedAt)}
-async function refreshStatus(){try{let s=await api('/status');online.textContent='Service Online';const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';model.textContent='Model: '+(s.model||'Not configured')+rm;let ve=document.getElementById('appVersion');if(ve){ve.textContent='v'+(s.version||'')}else{let h=document.querySelector('.top h1, h1');if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}}const ae=s.accept_enrichment||null;task.textContent=(s.running?'Running: '+s.mode:'Idle')+(ae&&ae.active&&ae.message?' · '+ae.message:'')+(s.last_result?' · Last: '+s.last_result:'')+(s.last_error?' · Error: '+s.last_error:'');if(!_jobSeenInit){_jobSeenInit=true;_jobWasRunning=!!s.running;_lastNotifiedFinishedAt=String(s.finished_at||'')}else{if(_jobWasRunning&&!s.running){const fin=String(s.finished_at||'');if(!fin||fin!==_lastNotifiedFinishedAt){_lastNotifiedFinishedAt=fin;showToast(s.last_error?('Job failed: '+s.last_error):(s.last_result||'Background job finished'),s.last_error?'err':'ok')}}_jobWasRunning=!!s.running}if(!_acceptBgSeenInit){_acceptBgSeenInit=true;_acceptBgWasActive=!!(ae&&ae.active);_lastAcceptNotifiedAt=String((ae&&ae.finished_at)||'')}else{const nowActive=!!(ae&&ae.active);if(_acceptBgWasActive&&!nowActive){const aFin=String((ae&&ae.finished_at)||'');if(!aFin||aFin!==_lastAcceptNotifiedAt){_lastAcceptNotifiedAt=aFin;showToast((ae&&ae.message)||'Accepted papers enriched','ok');if(typeof refreshCounts==='function')refreshCounts();if(typeof refreshTrees==='function')refreshTrees();if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();if(typeof loadCandidates==='function')loadCandidates()}}_acceptBgWasActive=nowActive}}catch(e){online.textContent='Offline'}}
+function markJobToastHandled(idOrTs){
+  if(!idOrTs)return;
+  const v=String(idOrTs);
+  _handledJobIds.add(v);
+  _lastNotifiedFinishedAt=v;
+  if(v.startsWith('job_'))_lastSeenQueueJobId=v;
+}
+function _formatQueueSub(qs){
+  if(!qs)return 'Queue idle';
+  const qn=Number(qs.queued_count||0);
+  if(qs.running_id){
+    const lbl=String(qs.running_label||'Running').trim();
+    return lbl+(qn>0?` (+${qn} queued)`:'');
+  }
+  if(qn>0)return `${qn} queued`;
+  return 'Queue idle';
+}
+async function refreshStatus(){
+  try{
+    let s=await api('/status');
+    online.textContent='Service Online';
+    const rm=s.routing_mode?` · ${s.routing_mode.replaceAll('_',' ')}`:'';
+    model.textContent='Model: '+(s.model||'Not configured')+rm;
+    let ve=document.getElementById('appVersion');
+    if(ve){ve.textContent='v'+(s.version||'')}
+    else{
+      let h=document.querySelector('.top h1, h1');
+      if(h&&s.version){let spans=[...h.querySelectorAll('span')],vs=spans.find(x=>/^v\d+\.\d+\.\d+$/i.test((x.textContent||'').trim()));if(vs)vs.textContent='v'+s.version}
+    }
+    const qs=s.queue_summary||null;
+    const ae=s.accept_enrichment||null;
+    // Coordinate Pending KPI card cleanly: refreshCounts() owns #pending, refreshStatus() owns #pendingQueueSub.
+    const qSub=document.getElementById('pendingQueueSub');
+    if(qSub)qSub.textContent=_formatQueueSub(qs);
+    const runTxt=(qs&&qs.running_id)?('Running: '+(qs.running_label||qs.running_kind)+((qs.queued_count||0)>0?` (+${qs.queued_count} queued)`:'')):(s.running?'Running: '+s.mode:'Idle');
+    task.textContent=runTxt+(ae&&ae.active&&ae.message&&!(qs&&qs.running_kind==='accept_enrichment')?' · '+ae.message:'')+(qs&&qs.running_message?' · '+qs.running_message:(s.last_result?' · Last: '+s.last_result:''))+(s.last_error?' · Error: '+s.last_error:'');
+
+    if(qs&&qs.last_job_id!==undefined){
+      const lj=String(qs.last_job_id||'');
+      if(!_jobSeenInit){
+        _jobSeenInit=true;
+        _lastSeenQueueJobId=lj;
+        if(lj)_handledJobIds.add(lj);
+        _jobWasRunning=!!(s.running||qs.running_id);
+        _lastNotifiedFinishedAt=String(s.finished_at||'');
+      }else if(lj&&lj!==_lastSeenQueueJobId&&!_handledJobIds.has(lj)){
+        _lastSeenQueueJobId=lj;
+        _handledJobIds.add(lj);
+        const st=String(qs.last_job_status||'');
+        if(st==='failed'){
+          showToast('Job failed: '+(qs.last_job_error||qs.last_job_label||'Error'),'err');
+        }else if(st==='done'){
+          showToast(qs.last_job_result||qs.last_job_label||'Background job finished','ok');
+        }
+        if(typeof refreshCounts==='function')refreshCounts();
+        if(typeof refreshTrees==='function')refreshTrees();
+        if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();
+        if(qs.last_job_kind==='accept_enrichment'&&typeof loadCandidates==='function')loadCandidates();
+        if(selectedKey&&qs.last_job_item_key&&qs.last_job_item_key===selectedKey&&typeof selectItem==='function')selectItem(selectedKey);
+      }
+      _jobWasRunning=!!(s.running||qs.running_id);
+    }else if(!_jobSeenInit){
+      _jobSeenInit=true;_jobWasRunning=!!s.running;_lastNotifiedFinishedAt=String(s.finished_at||'');
+    }else{
+      if(_jobWasRunning&&!s.running){
+        const fin=String(s.finished_at||'');
+        if((!fin||fin!==_lastNotifiedFinishedAt)&&!_handledJobIds.has(fin)){
+          _lastNotifiedFinishedAt=fin;
+          showToast(s.last_error?('Job failed: '+s.last_error):(s.last_result||'Background job finished'),s.last_error?'err':'ok');
+        }
+      }
+      _jobWasRunning=!!s.running;
+    }
+
+    if(!_acceptBgSeenInit){
+      _acceptBgSeenInit=true;
+      _acceptBgWasActive=!!(ae&&ae.active);
+      _lastAcceptNotifiedAt=String((ae&&ae.finished_at)||'');
+    }else{
+      const nowActive=!!(ae&&ae.active);
+      if(_acceptBgWasActive&&!nowActive&&!(qs&&qs.last_job_kind==='accept_enrichment')){
+        const aFin=String((ae&&ae.finished_at)||'');
+        if(!aFin||aFin!==_lastAcceptNotifiedAt){
+          _lastAcceptNotifiedAt=aFin;
+          showToast((ae&&ae.message)||'Accepted papers enriched','ok');
+          if(typeof refreshCounts==='function')refreshCounts();
+          if(typeof refreshTrees==='function')refreshTrees();
+          if(typeof refreshNeedsAttention==='function')refreshNeedsAttention();
+          if(typeof loadCandidates==='function')loadCandidates();
+        }
+      }
+      _acceptBgWasActive=nowActive;
+    }
+  }catch(e){online.textContent='Offline'}
+}
 async function refreshSettings(){}
 async function saveSettings(){}
 async function refreshUsage(){const el=document.getElementById('usage');if(!el)return;try{let u=await api('/usage'),M=n=>(Number(n||0)/1e6).toFixed(3);el.textContent=`Today: ${u.today.calls} calls | in ${M(u.today.input_tokens)} M | out ${M(u.today.output_tokens)} M | total ${M(u.today.total_tokens)} M\nThis month: ${u.month.calls} calls | in ${M(u.month.input_tokens)} M | out ${M(u.month.output_tokens)} M | total ${M(u.month.total_tokens)} M\nLocal records: ${u.indexed_papers}`}catch(e){el.textContent=e.message}}

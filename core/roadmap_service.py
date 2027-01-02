@@ -145,6 +145,212 @@ def _extract_json_object(raw_text):
     return None
 
 
+PAPER_ROLES = (
+    ("foundational", "Foundational", "#7c3aed"),
+    ("method", "Method", "#1d4ed8"),
+    ("benchmark", "Benchmark", "#d97706"),
+    ("application", "Application", "#059669"),
+    ("survey", "Survey", "#0891b2"),
+)
+_ROLE_COLOR_MAP = {k: (lbl, col) for k, lbl, col in PAPER_ROLES}
+
+
+def _infer_paper_role(raw_role, paper=None, node=None):
+    """Normalize or deterministically infer a paper's scientific role."""
+    s = re.sub(r"[^a-z]+", " ", str(raw_role or "").lower()).strip()
+    if s:
+        if any(w in s for w in ("foundat", "seminal", "milestone", "pioneer", "classic")):
+            return "foundational"
+        if any(w in s for w in ("survey", "review", "overview", "taxonomy", "meta analysis")):
+            return "survey"
+        if any(w in s for w in ("bench", "dataset", "eval", "corpus", "metric", "challenge")):
+            return "benchmark"
+        if any(w in s for w in ("app", "domain", "clinical", "medical", "deploy", "system", "biomed")):
+            return "application"
+        if any(w in s for w in ("method", "model", "arch", "algo", "train", "optim", "framework")):
+            return "method"
+
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            (node or {}).get("title"),
+            (paper or {}).get("title"),
+            (paper or {}).get("quick_meta"),
+            (node or {}).get("stage"),
+        )
+    ).lower()
+    if re.search(r"\b(survey|review|tutorial|overview|meta-analysis|systematic review)\b", blob):
+        return "survey"
+    if re.search(r"\b(benchmark|dataset|corpus|leaderboard|evaluation suite|shared task)\b", blob):
+        return "benchmark"
+    if re.search(r"\b(clinical|diagnosis|patient|biomedical|imaging|segmentation|radiology|drug|protein|genomic|application|real-world)\b", blob):
+        return "application"
+    if re.search(r"\b(foundation|foundational|seminal|residual learning|attention is all you need|transformer|imagenet|alexnet|bert|gpt)\b", blob):
+        return "foundational"
+    return "method"
+
+
+def _build_default_reading_path(nodes, links=None):
+    """Build a deterministic 3-tier Guided Reading Path using roles and link topology."""
+    if not nodes:
+        return []
+    in_deg = {n["key"]: 0 for n in nodes if n.get("key")}
+    out_deg = {n["key"]: 0 for n in nodes if n.get("key")}
+    for ln in links or []:
+        fk = str(ln.get("from_key") or "")
+        tk = str(ln.get("to_key") or "")
+        if fk in out_deg and tk in in_deg and fk != tk:
+            out_deg[fk] += 1
+            in_deg[tk] += 1
+
+    def _sort_key(n):
+        k = n.get("key") or ""
+        return (-(out_deg.get(k, 0)), _year_sort_key(n.get("year")), int(n.get("paper_index") or 0))
+
+    tier1, tier2, tier3 = [], [], []
+    for n in sorted(nodes, key=_sort_key):
+        role = _infer_paper_role(n.get("role"), node=n)
+        focus = _clean_text(
+            n.get("methodological_leap") or n.get("key_result") or n.get("bottleneck_addressed") or "Core contribution and problem framing.",
+            180,
+        )
+        item = {
+            "paper_index": int(n.get("paper_index") or 0),
+            "key": str(n.get("key") or ""),
+            "title": str(n.get("title") or n.get("short_label") or "Paper"),
+            "short_label": str(n.get("short_label") or n.get("title") or "Paper"),
+            "year": str(n.get("year") or ""),
+            "role": role,
+            "focus": focus,
+        }
+        if role in ("foundational", "survey", "benchmark"):
+            tier1.append(item)
+        elif role == "application":
+            tier3.append(item)
+        else:
+            tier2.append(item)
+
+    # Ensure balanced progression when roles collapse into a single bucket.
+    if not tier1 and tier2:
+        tier1.append(tier2.pop(0))
+    if not tier3 and len(tier2) >= 2:
+        tier2.sort(key=lambda x: (_year_sort_key(x.get("year")), x.get("paper_index") or 0))
+        tier3.append(tier2.pop(-1))
+
+    tiers = []
+    for tid, label, items in (
+        ("tier_1", "Tier 1: Foundations", tier1),
+        ("tier_2", "Tier 2: Core Methods", tier2),
+        ("tier_3", "Tier 3: Applications & Frontier", tier3),
+    ):
+        if items:
+            items.sort(key=lambda x: (_year_sort_key(x.get("year")), x.get("paper_index") or 0))
+            tiers.append({"id": tid, "label": label, "items": items})
+    return tiers
+
+
+def _validate_or_build_reading_path(raw_rp, nodes, links=None, papers=None):
+    by_key = {str(n.get("key") or ""): n for n in (nodes or []) if n.get("key")}
+    by_idx = {int(n.get("paper_index") or 0): n for n in (nodes or []) if n.get("paper_index")}
+    if not isinstance(raw_rp, list) or not raw_rp:
+        return _build_default_reading_path(nodes, links)
+
+    default_labels = (
+        ("tier_1", "Tier 1: Foundations"),
+        ("tier_2", "Tier 2: Core Methods"),
+        ("tier_3", "Tier 3: Applications & Frontier"),
+    )
+    tiers = []
+    used_keys = set()
+    for t_i, raw_t in enumerate(raw_rp[:3]):
+        if not isinstance(raw_t, dict):
+            continue
+        def_id, def_lbl = default_labels[min(t_i, 2)]
+        label = _clean_text(raw_t.get("label") or raw_t.get("tier") or def_lbl, 60) or def_lbl
+        items = []
+        for raw_item in raw_t.get("items") or raw_t.get("papers") or []:
+            if not isinstance(raw_item, dict):
+                continue
+            key = str(raw_item.get("key") or "").strip()
+            node = by_key.get(key)
+            if node is None:
+                try:
+                    node = by_idx.get(int(raw_item.get("paper_index")))
+                except Exception:
+                    node = None
+            if node is None or node["key"] in used_keys:
+                continue
+            used_keys.add(node["key"])
+            focus = _clean_text(
+                raw_item.get("focus") or raw_item.get("reason") or node.get("methodological_leap") or node.get("key_result") or "",
+                180,
+            ) or "Review core methodology and empirical takeaway."
+            items.append({
+                "paper_index": int(node.get("paper_index") or 0),
+                "key": str(node.get("key") or ""),
+                "title": str(node.get("title") or node.get("short_label") or "Paper"),
+                "short_label": str(node.get("short_label") or node.get("title") or "Paper"),
+                "year": str(node.get("year") or ""),
+                "role": _infer_paper_role(node.get("role"), node=node),
+                "focus": focus,
+            })
+        if items:
+            tiers.append({"id": def_id, "label": label, "items": items})
+
+    if not tiers:
+        return _build_default_reading_path(nodes, links)
+
+    # Append any omitted papers to Tier 2 (or last tier) so no roadmap paper is dropped.
+    remaining = [n for n in (nodes or []) if n.get("key") not in used_keys]
+    if remaining:
+        target = tiers[1] if len(tiers) >= 2 else tiers[-1]
+        for n in remaining:
+            target["items"].append({
+                "paper_index": int(n.get("paper_index") or 0),
+                "key": str(n.get("key") or ""),
+                "title": str(n.get("title") or n.get("short_label") or "Paper"),
+                "short_label": str(n.get("short_label") or n.get("title") or "Paper"),
+                "year": str(n.get("year") or ""),
+                "role": _infer_paper_role(n.get("role"), node=n),
+                "focus": _clean_text(n.get("methodological_leap") or n.get("key_result") or "Compare against tier peers.", 180),
+            })
+    return tiers
+
+
+def ensure_roadmap_compat(result, sources=None):
+    """Non-destructively enrich saved/legacy roadmaps with scientific roles and Guided Reading Path."""
+    res = dict(result or {})
+    src_by_key = {str(s.get("key") or ""): s for s in (sources or []) if isinstance(s, dict)}
+    nodes = []
+    for raw_n in res.get("nodes") or []:
+        if not isinstance(raw_n, dict):
+            continue
+        n = dict(raw_n)
+        src = src_by_key.get(str(n.get("key") or ""), {})
+        n["role"] = _infer_paper_role(n.get("role"), paper=src, node=n)
+        if not n.get("title") and src.get("title"):
+            n["title"] = src["title"]
+        nodes.append(n)
+    res["nodes"] = nodes
+    res["reading_path"] = _validate_or_build_reading_path(res.get("reading_path"), nodes, res.get("links") or [], sources)
+    return res
+
+
+def _shorten_track_name(name, fallback="Evolution"):
+    s = _clean_text(name or fallback, 60)
+    if len(s) <= 20:
+        return s
+    words = s.split()
+    out = ""
+    for w in words:
+        cand = (out + " " + w).strip()
+        if len(cand) <= 20:
+            out = cand
+        else:
+            break
+    return out or s[:20].rstrip(" -/,&")
+
+
 def build_roadmap_prompt(papers, scope_label="", output_language="english"):
     lang = {
         "english": "English",
@@ -180,7 +386,7 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
         "title": "4-10 word descriptive roadmap title",
         "summary": "2-4 sentence chronological synthesis of paradigm shifts",
         "tracks": [
-            {"id": "track_1", "name": "Track Name", "description": "1 short sentence"}
+            {"id": "track_1", "name": "Short label (<=20 chars)", "description": "1 short sentence"}
         ],
         "nodes": [
             {
@@ -189,6 +395,7 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
                 "year": "2020",
                 "short_label": "3-6 word short node label",
                 "track_id": "track_1",
+                "role": "foundational|method|benchmark|application|survey",
                 "stage": "Foundation|Scaling|Refinement|Application|Evaluation",
                 "bottleneck_addressed": "prior limitation tackled",
                 "methodological_leap": "core technical advance",
@@ -214,6 +421,22 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
                 "suggested_direction": "Concrete open research direction",
             }
         ],
+        "reading_path": [
+            {
+                "label": "Tier 1: Foundations",
+                "items": [
+                    {"paper_index": 1, "key": "ITEM_KEY", "focus": "1 concise sentence on what to focus on"}
+                ],
+            },
+            {
+                "label": "Tier 2: Core Methods",
+                "items": [],
+            },
+            {
+                "label": "Tier 3: Applications & Frontier",
+                "items": [],
+            },
+        ],
     }
     return (
         "You are a rigorous scientific synthesis architect building a Tech Evolution Roadmap and Research Gaps map.\n"
@@ -221,11 +444,12 @@ def build_roadmap_prompt(papers, scope_label="", output_language="english"):
         f"Output language: {lang}. Keep JSON keys strictly in English.\n"
         "RULES:\n"
         "1. Use ONLY evidence explicitly present in the supplied papers (respect each paper's Evidence level; never invent full-text claims for Abstract or Metadata-only papers).\n"
-        "2. Group papers into 1-4 coherent technical evolution tracks (e.g., Architecture, Training, Evaluation, Domain Application).\n"
-        "3. Include EVERY supplied paper exactly once in `nodes`, preserving its exact `key` and `paper_index`.\n"
+        "2. Group papers into 1-4 coherent technical evolution tracks with SHORT names (2-3 words, <= 20 characters, e.g., Benchmarks, Backbones, Dense & Detection, Domain Apps).\n"
+        "3. Include EVERY supplied paper exactly once in `nodes`, preserving its exact `key` and `paper_index`, and assign `role` strictly from: foundational, method, benchmark, application, survey.\n"
         "4. Build directed `links` connecting earlier/prior papers to later papers that build on or solve their bottlenecks.\n"
         "5. Cluster 3-5 recurring unsolved `research_gaps` grounded in the supplied limitations with valid `paper_indices`.\n"
-        "6. Return valid JSON ONLY matching SCHEMA (no Markdown fences, no commentary).\n\n"
+        "6. Build `reading_path` with 3 ordered tiers (Tier 1: Foundations, Tier 2: Core Methods, Tier 3: Applications & Frontier), placing each paper once with a 1-line reading `focus`.\n"
+        "7. Return valid JSON ONLY matching SCHEMA (no Markdown fences, no commentary).\n\n"
         f"SCHEMA={json.dumps(schema, ensure_ascii=False)}\n\n"
         "PAPERS:\n" + "\n\n".join(blocks)
     )
@@ -243,6 +467,7 @@ def _build_fallback_roadmap(papers, fallback_title="Research Roadmap"):
         short = " ".join(p["title"].split()[:6])
         if len(p["title"].split()) > 6:
             short += "..."
+        role = _infer_paper_role("", paper=p)
         nodes.append({
             "paper_index": p["index"],
             "key": p["key"],
@@ -250,6 +475,7 @@ def _build_fallback_roadmap(papers, fallback_title="Research Roadmap"):
             "year": p["year"],
             "short_label": short,
             "track_id": "track_main",
+            "role": role,
             "stage": "Chronological",
             "evidence_level": p["evidence_level"],
             "bottleneck_addressed": p["problem"][:200] or "See source paper",
@@ -268,16 +494,17 @@ def _build_fallback_roadmap(papers, fallback_title="Research Roadmap"):
     return {
         "title": _clean_text(fallback_title, 100) or "Research Roadmap",
         "summary": "Chronological fallback roadmap generated from available paper metadata and Research Cards.",
-        "tracks": [{"id": "track_main", "name": "Chronological Progression", "description": "Papers ordered by publication year."}],
+        "tracks": [{"id": "track_main", "name": "Timeline", "description": "Papers ordered by publication year."}],
         "nodes": nodes,
         "links": links,
         "research_gaps": [],
+        "reading_path": _build_default_reading_path(nodes, links),
         "fallback": True,
     }
 
 
 def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadmap"):
-    """Validate LLM roadmap JSON and guarantee every paper is represented cleanly."""
+    """Validate LLM roadmap JSON and guarantee every paper, role, and reading tier cleanly."""
     obj = _extract_json_object(raw_text)
     if not obj:
         return _build_fallback_roadmap(papers, fallback_title=fallback_title)
@@ -296,11 +523,11 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
         seen_tracks.add(tid)
         tracks.append({
             "id": tid,
-            "name": _clean_text(t.get("name") or tid, 70),
+            "name": _shorten_track_name(t.get("name") or tid),
             "description": _clean_text(t.get("description") or "", 200),
         })
     if not tracks:
-        tracks = [{"id": "track_main", "name": "Main Evolution Track", "description": "Primary research progression."}]
+        tracks = [{"id": "track_main", "name": "Main Track", "description": "Primary research progression."}]
     valid_track_ids = {t["id"] for t in tracks}
     default_track = tracks[0]["id"]
 
@@ -331,6 +558,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
             "year": _clean_text(p["year"] or n.get("year") or "", 12),
             "short_label": short,
             "track_id": tid,
+            "role": _infer_paper_role(n.get("role"), paper=p, node=n),
             "stage": _clean_text(n.get("stage") or "", 40),
             "evidence_level": p["evidence_level"],
             "bottleneck_addressed": _clean_text(n.get("bottleneck_addressed") or "", 320),
@@ -354,6 +582,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
                 "year": p["year"],
                 "short_label": short,
                 "track_id": default_track,
+                "role": _infer_paper_role("", paper=p),
                 "stage": "",
                 "evidence_level": p["evidence_level"],
                 "bottleneck_addressed": p["problem"][:220],
@@ -415,6 +644,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
     # Keep only tracks that have nodes (falling back cleanly to first track if empty).
     used_tids = {n["track_id"] for n in nodes}
     tracks = [t for t in tracks if t["id"] in used_tids] or [tracks[0]]
+    reading_path = _validate_or_build_reading_path(obj.get("reading_path"), nodes, links, papers)
 
     return {
         "title": _clean_text(obj.get("title") or fallback_title, 110) or fallback_title,
@@ -423,6 +653,7 @@ def parse_and_validate_roadmap(raw_text, papers, fallback_title="Research Roadma
         "nodes": nodes,
         "links": links,
         "research_gaps": gaps,
+        "reading_path": reading_path,
         "fallback": False,
     }
 
@@ -606,11 +837,24 @@ def _wrap_label_lines(text, width=25, max_lines=2):
 
 
 def roadmap_to_svg(result, sources=None):
-    """Render a self-contained, XML-safe interactive SVG evolution graph (zero external CDNs)."""
-    tracks = list((result or {}).get("tracks") or [{"id": "track_main", "name": "Evolution Track"}])
-    nodes = list((result or {}).get("nodes") or [])
-    links = list((result or {}).get("links") or [])
-    title = str((result or {}).get("title") or "Research Roadmap")
+    """Render a self-contained, XML-safe true-timeline swimlane SVG (zero external CDNs)."""
+    res = ensure_roadmap_compat(result, sources)
+    tracks = list(res.get("tracks") or [{"id": "track_main", "name": "Timeline"}])
+    nodes = list(res.get("nodes") or [])
+    links = list(res.get("links") or [])
+    title = str(res.get("title") or "Research Roadmap")
+
+    # Group nodes into chronological year columns.
+    numeric_years = sorted({
+        _year_sort_key(n.get("year"))
+        for n in nodes
+        if _year_sort_key(n.get("year")) != 9999
+    })
+    has_undated = any(_year_sort_key(n.get("year")) == 9999 for n in nodes)
+    year_cols = list(numeric_years) + ([9999] if has_undated else [])
+    if not year_cols:
+        year_cols = [9999]
+    col_index = {y: i for i, y in enumerate(year_cols)}
 
     by_track = {t["id"]: [] for t in tracks}
     for n in nodes:
@@ -619,108 +863,169 @@ def roadmap_to_svg(result, sources=None):
     for tid in by_track:
         by_track[tid].sort(key=lambda x: (_year_sort_key(x.get("year")), int(x.get("paper_index") or 0)))
 
-    left_pad = 190
-    top_pad = 78
-    card_w = 210
-    card_h = 86
-    col_gap = 56
-    row_gap = 46
+    rail_x = 14
+    rail_w = 152
+    left_pad = 188
+    ruler_y = 74
+    lane_start_y = 112
+    card_w = 216
+    card_h = 104
+    col_gap = 46
+    stack_gap = 12
+    lane_pad_y = 16
+    lane_gap = 14
 
-    max_cols = max((len(v) for v in by_track.values()), default=1)
-    width = max(780, left_pad + max_cols * (card_w + col_gap) + 40)
-    height = top_pad + len(tracks) * (card_h + row_gap) + 32
+    col_step = card_w + col_gap
+    right_pad = 36
+    width = max(840, left_pad + len(year_cols) * card_w + max(0, len(year_cols) - 1) * col_gap + right_pad)
 
-    ev_colors = {
-        "research_card": ("#137333", "Research Card"),
-        "abstract": ("#1769e0", "Abstract"),
-        "metadata": ("#69727b", "Metadata only"),
-    }
-
+    # Pre-compute vertical stacking and lane heights per (track_id, year_col).
     positions = {}
+    node_track = {}
+    lane_meta = []
+    cur_y = lane_start_y
+    for r_idx, t in enumerate(tracks):
+        tid = t["id"]
+        cell_buckets = {}
+        for n in by_track[tid]:
+            yc = col_index.get(_year_sort_key(n.get("year")), len(year_cols) - 1)
+            cell_buckets.setdefault(yc, []).append(n)
+        max_stack = max((len(v) for v in cell_buckets.values()), default=1)
+        lane_h = lane_pad_y * 2 + max_stack * card_h + max(0, max_stack - 1) * stack_gap
+        lane_meta.append((r_idx, t, cur_y, lane_h))
+        for yc, bucket in cell_buckets.items():
+            nx = left_pad + yc * col_step
+            for s_i, n in enumerate(bucket):
+                ny = cur_y + lane_pad_y + s_i * (card_h + stack_gap)
+                positions[n["key"]] = (nx, ny)
+                node_track[n["key"]] = tid
+        cur_y += lane_h + lane_gap
+
+    height = cur_y + 18
+
     svg_parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{_xml_esc(title)}">',
         '<defs>',
-        '<marker id="rm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">',
+        '<marker id="rm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">',
         '<path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>',
         '</marker>',
+        '<marker id="rm-arrow-cross" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">',
+        '<path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>',
+        '</marker>',
+        '<marker id="rm-arrow-focus" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">',
+        '<path d="M 0 1 L 10 5 L 0 9 z" fill="#1769e0"/>',
+        '</marker>',
         '</defs>',
-        '<rect x="0" y="0" width="100%" height="100%" rx="12" fill="#fafbfc" stroke="#e2e8f0"/>',
-        f'<text x="20" y="30" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#1e293b">{_xml_esc(title[:90])}</text>',
+        f'<rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="#fafbfc" stroke="#e2e8f0"/>',
+        f'<text x="20" y="30" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">{_xml_esc(title[:95])}</text>',
     ]
 
-    # Compact evidence legend.
+    # Scientific paper role legend (no evidence-level dots inside the SVG graph).
     lx = 20
-    for ev_key, (col, lbl) in ev_colors.items():
-        svg_parts.append(f'<circle cx="{lx + 5}" cy="50" r="5" fill="{col}"/>')
-        svg_parts.append(f'<text x="{lx + 15}" y="54" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#475569">{_xml_esc(lbl)}</text>')
-        lx += 118 if ev_key == "research_card" else 96
+    for role_key, role_lbl, role_col in PAPER_ROLES:
+        svg_parts.append(f'<rect x="{lx}" y="44" width="10" height="10" rx="3" fill="{role_col}"/>')
+        svg_parts.append(
+            f'<text x="{lx + 15}" y="53" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">{_xml_esc(role_lbl)}</text>'
+        )
+        lx += max(82, len(role_lbl) * 7 + 34)
 
-    # Track lanes and node positions.
-    for r_idx, t in enumerate(tracks):
-        ty = top_pad + r_idx * (card_h + row_gap)
+    # Track swimlanes and embedded left labels (also exposes data-track-* for sticky browser rail).
+    for r_idx, t, ly, lh in lane_meta:
+        tid = t["id"]
+        short_name = _shorten_track_name(t.get("name") or tid)
         lane_bg = "#f1f5f9" if r_idx % 2 == 0 else "#f8fafc"
-        lane_tip = f'<title>{_xml_esc(t.get("name","") + ": " + t.get("description",""))}</title>' if t.get("description") else ""
-        t_lines = _wrap_label_lines(t.get("name") or t["id"], width=18, max_lines=2)
+        lane_tip = f'<title>{_xml_esc(short_name + (": " + t["description"] if t.get("description") else ""))}</title>'
+        t_lines = _wrap_label_lines(short_name, width=16, max_lines=2)
+        text_start_y = ly + lh / 2 - ((len(t_lines) - 1) * 8) + 4
         t_texts = "".join(
-            f'<text x="26" y="{ty + 30 + li * 16}" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#334155">{_xml_esc(tl)}</text>'
+            f'<text x="{rail_x + 12}" y="{text_start_y + li * 16:.1f}" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#1e293b">{_xml_esc(tl)}</text>'
             for li, tl in enumerate(t_lines)
         )
         svg_parts.append(
-            f'<g>{lane_tip}<rect x="14" y="{ty - 12}" width="{width - 28}" height="{card_h + 24}" rx="8" fill="{lane_bg}" stroke="#e2e8f0"/>{t_texts}</g>'
+            f'<g class="rmLane" data-track-id="{_xml_esc(tid)}" data-track-name="{_xml_esc(short_name)}" data-track-y="{ly}" data-track-h="{lh}">'
+            f'{lane_tip}'
+            f'<rect x="{rail_x}" y="{ly}" width="{width - rail_x - 14}" height="{lh}" rx="8" fill="{lane_bg}" stroke="#e2e8f0"/>'
+            f'<rect x="{rail_x}" y="{ly}" width="{rail_w}" height="{lh}" rx="8" fill="{lane_bg}" stroke="#e2e8f0"/>'
+            f'{t_texts}</g>'
         )
-        for c_idx, n in enumerate(by_track[t["id"]]):
-            nx = left_pad + c_idx * (card_w + col_gap)
-            ny = ty
-            positions[n["key"]] = (nx, ny)
 
-    # Directed evolution edges drawn behind node cards.
+    # True chronological year ruler and vertical dashed gridlines.
+    grid_bottom = max(lane_start_y + 20, cur_y - lane_gap)
+    svg_parts.append(
+        f'<rect x="{left_pad - 10}" y="{ruler_y - 4}" width="{width - left_pad - right_pad + 20}" height="28" rx="6" fill="#eef2f6"/>'
+    )
+    svg_parts.append(
+        f'<text x="{rail_x + 12}" y="{ruler_y + 14}" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="#475569">YEAR</text>'
+    )
+    for yc, yr in enumerate(year_cols):
+        cx = left_pad + yc * col_step + card_w / 2
+        ylbl = str(yr) if yr != 9999 else "Undated"
+        svg_parts.append(
+            f'<line x1="{cx:.1f}" y1="{ruler_y + 24}" x2="{cx:.1f}" y2="{grid_bottom}" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 4" opacity="0.65"/>'
+        )
+        svg_parts.append(
+            f'<rect x="{cx - 32:.1f}" y="{ruler_y}" width="64" height="20" rx="10" fill="#1e293b"/>'
+            f'<text x="{cx:.1f}" y="{ruler_y + 14}" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">{_xml_esc(ylbl)}</text>'
+        )
+
+    # Directed evolution edges drawn behind node cards (cross-track dimmed by default).
     for ln in links:
-        fk = ln.get("from_key")
-        tk = ln.get("to_key")
+        fk = str(ln.get("from_key") or "")
+        tk = str(ln.get("to_key") or "")
         if fk not in positions or tk not in positions:
             continue
         x1, y1 = positions[fk]
         x2, y2 = positions[tk]
+        is_cross = node_track.get(fk) != node_track.get(tk)
         if x1 == x2:
-            sx, sy = x1 + card_w / 2, y1 + card_h
-            ex, ey = x2 + card_w / 2, y2
-            cx1, cy1, cx2, cy2 = sx + 28, sy + 20, ex + 28, ey - 20
+            sx, sy = x1 + card_w / 2, y1 + card_h if y1 < y2 else y1
+            ex, ey = x2 + card_w / 2, y2 if y1 < y2 else y2 + card_h
+            cx1, cy1, cx2, cy2 = sx + 30, (sy + ey) / 2, ex + 30, (sy + ey) / 2
         elif x1 < x2:
             sx, sy = x1 + card_w, y1 + card_h / 2
             ex, ey = x2, y2 + card_h / 2
-            dx = max(24, (ex - sx) * 0.45)
+            dx = max(22, (ex - sx) * 0.42)
             cx1, cy1, cx2, cy2 = sx + dx, sy, ex - dx, ey
         else:
             sx, sy = x1, y1 + card_h / 2
             ex, ey = x2 + card_w, y2 + card_h / 2
-            cx1, cy1, cx2, cy2 = sx - 32, sy - 26, ex + 32, ey - 26
-        edge_tip = f"{ln.get('relation','extends')}: {ln.get('bottleneck_addressed','')} -> {ln.get('leap','')}".strip(" :")
+            cx1, cy1, cx2, cy2 = sx - 28, sy - 24, ex + 28, ey - 24
+        rel = str(ln.get("relation") or "extends")
+        edge_tip = f"{rel}: {ln.get('bottleneck_addressed','')} -> {ln.get('leap','')}".strip(" :->")
+        cls = "rmEdge rmEdgeCross" if is_cross else "rmEdge"
+        stroke = "#94a3b8" if is_cross else "#64748b"
+        dash = ' stroke-dasharray="5 4"' if is_cross else ""
+        op = "0.38" if is_cross else "0.85"
+        marker = "url(#rm-arrow-cross)" if is_cross else "url(#rm-arrow)"
         svg_parts.append(
-            f'<path d="M {sx:.1f} {sy:.1f} C {cx1:.1f} {cy1:.1f}, {cx2:.1f} {cy2:.1f}, {ex:.1f} {ey:.1f}" '
-            f'fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#rm-arrow)">'
+            f'<path class="{cls}" data-from-key="{_xml_esc(fk)}" data-to-key="{_xml_esc(tk)}" '
+            f'd="M {sx:.1f} {sy:.1f} C {cx1:.1f} {cy1:.1f}, {cx2:.1f} {cy2:.1f}, {ex:.1f} {ey:.1f}" '
+            f'fill="none" stroke="{stroke}" stroke-width="1.6"{dash} opacity="{op}" marker-end="{marker}">'
             f'<title>{_xml_esc(edge_tip)}</title></path>'
         )
 
-    # Paper nodes with safe data-paper-key attribute and full XML-escaped <title> tooltip.
+    # Paper nodes with role accent, short label, and 1-line breakthrough snippet.
     for n in nodes:
         key = str(n.get("key") or "")
         if key not in positions:
             continue
         nx, ny = positions[key]
-        ev = str(n.get("evidence_level") or "metadata")
-        dot_color, ev_label = ev_colors.get(ev, ev_colors["metadata"])
-        label_lines = _wrap_label_lines(n.get("short_label") or n.get("title") or "Paper", width=24, max_lines=2)
+        role = _infer_paper_role(n.get("role"), node=n)
+        role_lbl, role_col = _ROLE_COLOR_MAP.get(role, ("Method", "#1d4ed8"))
+        tid = node_track.get(key, "")
+        label_lines = _wrap_label_lines(n.get("short_label") or n.get("title") or "Paper", width=25, max_lines=2)
+        snippet_src = n.get("methodological_leap") or n.get("key_result") or n.get("bottleneck_addressed") or ""
+        snippet_line = _wrap_label_lines(snippet_src, width=30, max_lines=1)[0] if snippet_src else ""
         year_txt = str(n.get("year") or "—")
         idx_txt = f"[{n.get('paper_index','')}]"
-        stage_txt = str(n.get("stage") or "")[:18]
         tooltip_parts = [
             f"[{n.get('paper_index','')}] {n.get('title','Untitled')} ({year_txt})",
-            f"Evidence: {ev_label}",
+            f"Role: {role_lbl}",
         ]
         if n.get("bottleneck_addressed"):
             tooltip_parts.append("Bottleneck: " + n["bottleneck_addressed"])
         if n.get("methodological_leap"):
-            tooltip_parts.append("Leap: " + n["methodological_leap"])
+            tooltip_parts.append("Breakthrough: " + n["methodological_leap"])
         if n.get("key_result"):
             tooltip_parts.append("Result: " + n["key_result"])
         if n.get("remaining_limitation"):
@@ -728,19 +1033,21 @@ def roadmap_to_svg(result, sources=None):
         tip_text = "\n".join(tooltip_parts)
 
         svg_parts.append(
-            f'<g class="rmNode" data-paper-key="{_xml_esc(key)}" tabindex="0" role="button" style="cursor:pointer">'
+            f'<g class="rmNode" data-paper-key="{_xml_esc(key)}" data-track-id="{_xml_esc(tid)}" data-role="{_xml_esc(role)}" tabindex="0" role="button" style="cursor:pointer">'
             f'<title>{_xml_esc(tip_text)}</title>'
-            f'<rect x="{nx}" y="{ny}" width="{card_w}" height="{card_h}" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>'
-            f'<circle cx="{nx + 14}" cy="{ny + 15}" r="4.5" fill="{dot_color}"/>'
-            f'<text x="{nx + 24}" y="{ny + 19}" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="#334155">{_xml_esc(idx_txt + " " + year_txt)}</text>'
-            + (
-                f'<text x="{nx + card_w - 10}" y="{ny + 19}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#64748b">{_xml_esc(stage_txt)}</text>'
-                if stage_txt
-                else ""
-            )
+            f'<rect x="{nx}" y="{ny}" width="{card_w}" height="{card_h}" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>'
+            f'<rect x="{nx}" y="{ny}" width="5" height="{card_h}" rx="3" fill="{role_col}"/>'
+            f'<circle cx="{nx + 16}" cy="{ny + 16}" r="4" fill="{role_col}"/>'
+            f'<text x="{nx + 25}" y="{ny + 20}" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="#334155">{_xml_esc(idx_txt + " " + year_txt)}</text>'
+            f'<text x="{nx + card_w - 10}" y="{ny + 20}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="10" font-weight="700" fill="{role_col}">{_xml_esc(role_lbl)}</text>'
             + "".join(
-                f'<text x="{nx + 12}" y="{ny + 42 + li * 17}" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">{_xml_esc(ll)}</text>'
+                f'<text x="{nx + 14}" y="{ny + 42 + li * 16}" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">{_xml_esc(ll)}</text>'
                 for li, ll in enumerate(label_lines)
+            )
+            + (
+                f'<text x="{nx + 14}" y="{ny + card_h - 14}" font-family="Segoe UI, Arial, sans-serif" font-size="10.2" fill="#64748b">{_xml_esc(snippet_line)}</text>'
+                if snippet_line
+                else ""
             )
             + '</g>'
         )
@@ -750,8 +1057,8 @@ def roadmap_to_svg(result, sources=None):
 
 
 def roadmap_to_markdown(result, sources=None, milestones=None):
-    """Export a validated roadmap as clean Markdown for meetings or related-work drafts."""
-    r = result or {}
+    """Export a validated roadmap as clean Markdown including Guided Reading Path."""
+    r = ensure_roadmap_compat(result, sources)
     lines = [f"# {r.get('title') or 'Research Roadmap'}", ""]
     if r.get("summary"):
         lines.extend([r["summary"], ""])
@@ -770,7 +1077,8 @@ def roadmap_to_markdown(result, sources=None, milestones=None):
             lines.append(tinfo["description"])
         lines.append("")
         for n in sorted(tnodes, key=lambda x: (_year_sort_key(x.get("year")), int(x.get("paper_index") or 0))):
-            lines.append(f"- **[{n.get('paper_index','')}] {n.get('title','Untitled')} ({n.get('year','')})** — *{n.get('evidence_level','metadata')}*")
+            role_lbl = _ROLE_COLOR_MAP.get(n.get("role", "method"), ("Method", "#1d4ed8"))[0]
+            lines.append(f"- **[{n.get('paper_index','')}] {n.get('title','Untitled')} ({n.get('year','')})** — *{role_lbl}*")
             if n.get("bottleneck_addressed"):
                 lines.append(f"  - Bottleneck addressed: {n['bottleneck_addressed']}")
             if n.get("methodological_leap"):
@@ -780,6 +1088,19 @@ def roadmap_to_markdown(result, sources=None, milestones=None):
             if n.get("remaining_limitation"):
                 lines.append(f"  - Remaining limitation: {n['remaining_limitation']}")
         lines.append("")
+
+    reading_path = r.get("reading_path") or []
+    if reading_path:
+        lines.extend(["## Guided Reading Path", ""])
+        for tier in reading_path:
+            lines.append(f"### {tier.get('label') or 'Stage'}")
+            for item in tier.get("items") or []:
+                role_lbl = _ROLE_COLOR_MAP.get(item.get("role", "method"), ("Method", "#1d4ed8"))[0]
+                lines.append(
+                    f"- **[{item.get('paper_index','')}] {item.get('title','Untitled')} ({item.get('year','')})** "
+                    f"*({role_lbl})* — Focus: {item.get('focus','')}"
+                )
+            lines.append("")
 
     links = r.get("links") or []
     if links:
