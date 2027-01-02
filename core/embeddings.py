@@ -449,7 +449,7 @@ def sync_cache_index(cache, local_llm_cfg=None, db_path=None, only_keys=None):
                     'VALUES(?,?,?,?,?,?,?) ON CONFLICT(item_key) DO UPDATE SET '
                     'doi=excluded.doi,title=excluded.title,abstract=excluded.abstract,'
                     'record_text=excluded.record_text,analysis_version=excluded.analysis_version',
-                    (skey, d.get('doi', ''), title, abstract, text[:12000], '', '2.4.3-local'),
+                    (skey, d.get('doi', ''), title, abstract, text[:12000], '', '2.5.0-local'),
                 )
 
                 if fn is None or embed_failed:

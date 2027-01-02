@@ -11,6 +11,7 @@ TASK_ROUTING_SPEC = [
     ("knowledge_ask", "Knowledge Agent", "online"),
     ("comparison", "Paper Comparison", "online"),
     ("roadmap", "Research Roadmap & Gaps", "online"),
+    ("project_workbench", "Project Workbench", "online"),
     ("related_papers", "Related Papers", "local"),
     ("watch_planner", "Watch Query Planner", "local"),
     ("watch_screening", "Watch Candidate Screening", "local"),
@@ -19,7 +20,7 @@ TASK_ROUTING_DEFAULTS = {k: d for k, _, d in TASK_ROUTING_SPEC}
 
 
 def normalize_task_routing(raw):
-    """Return a clean dict covering all 7 tasks with values restricted to online/local."""
+    """Return a clean dict covering all 8 tasks with values restricted to online/local."""
     src = raw if isinstance(raw, dict) else {}
     out = {}
     for task_id, _, default_side in TASK_ROUTING_SPEC:
